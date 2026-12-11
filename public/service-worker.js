@@ -1,4 +1,4 @@
-const cacheVersion = 'v1.11.3';
+const cacheVersion = 'v1.11.3-transfer-queue';
 const cacheTitle = `pairdrop-cache-${cacheVersion}`;
 const relativePathsToCache = [
     './',
@@ -6,6 +6,8 @@ const relativePathsToCache = [
     'manifest.json',
     'styles/styles-main.css',
     'styles/styles-deferred.css',
+    'scripts/transfer-queue-core.mjs',
+    'scripts/transfer-queue-panel.js',
     'scripts/browser-tabs-connector.js',
     'scripts/localization.js',
     'scripts/main.js',

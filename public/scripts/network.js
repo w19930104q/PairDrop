@@ -331,9 +331,97 @@ class Peer {
 
         this._filesQueue = [];
         this._busy = false;
+        this._fileBatchQueue = new TransferQueueCore.OrderedQueue({
+            name: `peer-file-batches-${peerId}`,
+            process: (payload, entry) => this._processFileBatch(payload, entry)
+        });
+        this._activeBatchEntry = null;
+        this._resolveActiveBatch = null;
+        this._batchMeta = null;
+        this._batchFileCount = 0;
+        this._currentFileIndex = -1;
 
         // evaluate auto accept
         this._evaluateAutoAccept();
+    }
+
+    enqueueFileBatch(files, meta = {}) {
+        const entry = this._fileBatchQueue.enqueue({files, meta}, {
+            id: meta.queueId ? `peer-batch-${meta.queueId}` : undefined,
+            sequence: meta.pasteSequence,
+            direction: TransferQueueCore.QUEUE_DIRECTION.SEND,
+            name: Array.isArray(files) ? files.map(file => file.name).join(', ') : '',
+            fileCount: Array.isArray(files) ? files.length : 0,
+            peerId: this._peerId,
+            ...meta
+        });
+        return entry.promise.catch(error => ({
+            accepted: false,
+            error: error?.message || String(error)
+        }));
+    }
+
+    async _processFileBatch({files, meta}, queueEntry) {
+        if (!Array.isArray(files) || files.length === 0) {
+            return {accepted: false, reason: 'empty-file-batch'};
+        }
+
+        this._activeBatchEntry = queueEntry;
+        this._batchMeta = meta || {};
+        this._batchFileCount = files.length;
+        this._currentFileIndex = -1;
+
+        const store = TransferQueueCore.transferQueueStore;
+        if (this._batchMeta.queueId) {
+            store.update(this._batchMeta.queueId, {
+                direction: TransferQueueCore.QUEUE_DIRECTION.SEND,
+                status: TransferQueueCore.QUEUE_STATUS.PREPARING,
+                progress: 0,
+                peerId: this._peerId
+            });
+        }
+
+        const batchCompleted = new Promise(resolve => {
+            this._resolveActiveBatch = resolve;
+        });
+
+        try {
+            await this.requestFileTransfer(files);
+            const result = await batchCompleted;
+
+            if (this._batchMeta.queueId) {
+                store.update(this._batchMeta.queueId, {
+                    status: result?.accepted === false
+                        ? TransferQueueCore.QUEUE_STATUS.FAILED
+                        : TransferQueueCore.QUEUE_STATUS.COMPLETED,
+                    progress: result?.accepted === false ? undefined : 1,
+                    error: result?.accepted === false ? (result.reason || 'transfer rejected') : undefined
+                });
+            }
+            return result;
+        } catch (error) {
+            console.error('File batch failed:', error);
+            if (this._batchMeta.queueId) {
+                store.update(this._batchMeta.queueId, {
+                    status: TransferQueueCore.QUEUE_STATUS.FAILED,
+                    progress: 1,
+                    error: error?.message || String(error)
+                });
+            }
+            throw error;
+        } finally {
+            this._activeBatchEntry = null;
+            this._batchMeta = null;
+            this._resolveActiveBatch = null;
+            this._batchFileCount = 0;
+            this._currentFileIndex = -1;
+        }
+    }
+
+    _completeActiveBatch(result) {
+        const resolve = this._resolveActiveBatch;
+        this._resolveActiveBatch = null;
+        if (resolve) resolve(result || {accepted: true});
     }
 
     sendJSON(message) {
@@ -484,6 +572,15 @@ class Peer {
     _dequeueFile() {
         this._busy = true;
         const file = this._filesQueue.shift();
+        this._currentFileIndex = this._batchFileCount - this._filesQueue.length - 1;
+        if (this._batchMeta?.queueId) {
+            TransferQueueCore.transferQueueStore.update(this._batchMeta.queueId, {
+                status: TransferQueueCore.QUEUE_STATUS.TRANSFERRING,
+                currentFileName: file.name,
+                fileIndex: this._currentFileIndex + 1,
+                fileCount: this._batchFileCount
+            });
+        }
         this._sendFile(file);
     }
 
@@ -537,7 +634,7 @@ class Peer {
                 this._sendNextPartition();
                 break;
             case 'progress':
-                this._onDownloadProgress(messageJSON.progress);
+                this._onSenderProgress(messageJSON.progress);
                 break;
             case 'files-transfer-response':
                 this._onFileTransferRequestResponded(messageJSON);
@@ -638,6 +735,21 @@ class Peer {
         Events.fire('set-progress', {peerId: this._peerId, progress: progress, status: 'transfer'});
     }
 
+    _onSenderProgress(progress) {
+        this._onDownloadProgress(progress);
+
+        if (!this._batchMeta?.queueId) return;
+        const fileProgress = Math.max(0, Math.min(1, Number(progress) || 0));
+        const aggregateProgress = this._batchFileCount > 0
+            ? (Math.max(0, this._currentFileIndex) + fileProgress) / this._batchFileCount
+            : fileProgress;
+
+        TransferQueueCore.transferQueueStore.update(this._batchMeta.queueId, {
+            status: TransferQueueCore.QUEUE_STATUS.TRANSFERRING,
+            progress: aggregateProgress
+        });
+    }
+
     async _onFileReceived(fileBlob) {
         const acceptedHeader = this._requestAccepted.header.shift();
         this._totalBytesReceived += fileBlob.size;
@@ -669,6 +781,7 @@ class Peer {
             this._busy = false;
             Events.fire('notify-user', Localization.getTranslation("notifications.file-transfer-completed"));
             Events.fire('files-sent'); // used by 'Snapdrop & PairDrop for Android' app
+            this._completeActiveBatch({accepted: true});
         }
         else {
             this._dequeueFile();
@@ -679,6 +792,7 @@ class Peer {
         if (!message.accepted) {
             Events.fire('set-progress', {peerId: this._peerId, progress: 1, status: 'wait'});
             this._filesRequested = null;
+            this._completeActiveBatch({accepted: false, reason: message.reason || 'rejected'});
             if (message.reason === 'ios-memory-limit') {
                 Events.fire('notify-user', Localization.getTranslation("notifications.ios-memory-limit"));
             }
@@ -1081,9 +1195,15 @@ class PeersManager {
         this.peers[detail.to]._respondToFileTransferRequest(detail.accepted);
     }
 
-    async _onFilesSelected(message) {
+    _onFilesSelected(message) {
         let files = mime.addMissingMimeTypesToFiles([...message.files]);
-        await this.peers[message.to].requestFileTransfer(files);
+        const peer = this.peers[message.to];
+        if (!peer) return;
+        peer.enqueueFileBatch(files, {
+            queueId: message.queueId,
+            pasteSequence: message.pasteSequence,
+            source: message.source || 'files-selected'
+        });
     }
 
     _onSendText(message) {

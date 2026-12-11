@@ -1115,3 +1115,193 @@ See note here: https://developer.mozilla.org/en-US/docs/Web/CSS/user-select */
     user-select: text;
 }
 
+/* Ordered transfer queue */
+#transfer-queue-panel {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    z-index: 40;
+    width: min(360px, calc(100vw - 24px));
+    max-height: min(46vh, 460px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    background: var(--dialog-bg-color);
+    color: rgb(var(--text-color));
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.24);
+    font-size: 12px;
+    pointer-events: none;
+    contain: layout paint;
+}
+
+#transfer-queue-panel .tq-header {
+    pointer-events: auto;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 0;
+    border-bottom: 1px solid var(--border-color);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+}
+
+#transfer-queue-panel .tq-title {
+    flex: 1;
+}
+
+#transfer-queue-panel .tq-count {
+    min-width: 34px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-color-secondary);
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+#transfer-queue-panel .tq-chevron {
+    width: 18px;
+    height: 18px;
+    fill: currentColor;
+    transition: transform 180ms ease;
+}
+
+#transfer-queue-panel.collapsed .tq-chevron {
+    transform: rotate(-90deg);
+}
+
+#transfer-queue-panel .tq-body {
+    pointer-events: auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px 0;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-color) transparent;
+}
+
+#transfer-queue-panel.collapsed .tq-body {
+    display: none;
+}
+
+.tq-row {
+    display: grid;
+    grid-template-columns: 26px minmax(0, 1fr);
+    gap: 8px;
+    align-items: start;
+    padding: 7px 12px;
+    border-left: 3px solid var(--primary-color);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 48px;
+}
+
+.tq-row:nth-child(even) {
+    background: color-mix(in srgb, var(--bg-color-secondary) 65%, transparent);
+}
+
+.tq-order {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--bg-color-secondary);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.tq-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tq-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+
+.tq-meta {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    color: rgb(var(--text-color) / 0.72);
+    min-width: 0;
+}
+
+.tq-direction {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-color-secondary);
+    font-size: 10px;
+}
+
+.tq-state {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tq-progress-track {
+    height: 3px;
+    margin-top: 3px;
+    border-radius: 999px;
+    background: var(--bg-color-secondary);
+    overflow: hidden;
+}
+
+.tq-progress-bar {
+    display: block;
+    height: 100%;
+    width: 0;
+    border-radius: inherit;
+    background: var(--primary-color);
+    transition: width 120ms linear;
+}
+
+.tq-row.tq-status-completed {
+    border-left-color: #00a69c;
+}
+
+.tq-row.tq-status-completed .tq-progress-bar {
+    background: #00a69c;
+}
+
+.tq-row.tq-status-failed {
+    border-left-color: #ff6b6b;
+}
+
+.tq-row.tq-status-failed .tq-state {
+    color: #ff6b6b;
+}
+
+.tq-row.tq-status-duplicate {
+    border-left-color: #ed9d01;
+    opacity: 0.82;
+}
+
+.tq-row.tq-status-duplicate .tq-progress-bar {
+    background: #ed9d01;
+}
+
+@media (max-width: 600px) {
+    #transfer-queue-panel {
+        right: 8px;
+        bottom: 8px;
+        width: calc(100vw - 16px);
+        max-height: 38vh;
+    }
+}
+

@@ -180,5 +180,24 @@
         "waiting": "Waiting…",
         "processing": "Processing…",
         "transferring": "Transferring…"
+    },
+    "transfer_queue": {
+        "title": "Transfer queue",
+        "direction_paste": "Paste",
+        "direction_send": "Send",
+        "direction_receive": "Receive",
+        "direction_save": "Save",
+        "status_queued": "Queued",
+        "status_preparing": "Preparing",
+        "status_hashing": "Checking content",
+        "status_ready": "Ready",
+        "status_running": "Running",
+        "status_transferring": "Transferring",
+        "status_saving": "Saving",
+        "status_completed": "Completed",
+        "status_failed": "Failed",
+        "status_duplicate": "Duplicate skipped",
+        "status_cancelled": "Cancelled",
+        "unnamed_file": "Unnamed file"
     }
 }

@@ -22,8 +22,17 @@ class PeersUI {
             active: false,
             descriptor: "",
             files: [],
-            text: ""
+            text: "",
+            pasteJobs: [],
+            pasteKeys: new Set()
         }
+        this._pasteSequence = 0;
+        this._pasteSessionId = 0;
+        this._pasteIngestQueue = new TransferQueueCore.OrderedQueue({
+            name: "paste-ingest",
+            process: payload => this._ingestPastedFiles(payload)
+        });
+        this._transferQueueStore = window.TransferQueueCore.transferQueueStore;
 
         Events.on('peer-joined', e => this._onPeerJoined(e.detail));
         Events.on('peer-added', _ => this._evaluateOverflowingPeers());
@@ -222,9 +231,8 @@ class PeersUI {
 
     _onPaste(e) {
         // prevent send on paste when dialog is open
-        if (this.shareMode.active || Dialog.anyDialogShown()) return;
+        if (Dialog.anyDialogShown()) return;
 
-        e.preventDefault()
         let files = e.clipboardData.files;
         let text = e.clipboardData.getData("Text");
 
@@ -232,14 +240,177 @@ class PeersUI {
         files = [...files];
 
         if (files.length > 0) {
-            Events.fire('activate-share-mode', {files: files});
-        } else if (text.length > 0) {
+            e.preventDefault();
+            this._queuePastedFiles(files);
+            return;
+        }
+
+        // While a file share panel is open, let ordinary text paste work in
+        // editable fields such as the device name.
+        if (this.shareMode.active) return;
+
+        e.preventDefault();
+        if (text.length > 0) {
             if (ShareTextDialog.isApproveShareTextSet()) {
                 Events.fire('share-text-dialog', text);
             } else {
                 Events.fire('activate-share-mode', {text: text});
             }
         }
+    }
+
+    _queuePastedFiles(files) {
+        const sequence = ++this._pasteSequence;
+        const storeEntry = this._transferQueueStore.add({
+            id: `paste-${Date.now().toString(36)}-${sequence}`,
+            sequence: sequence,
+            direction: TransferQueueCore.QUEUE_DIRECTION.PASTE,
+            status: TransferQueueCore.QUEUE_STATUS.HASHING,
+            name: files.length === 1 ? files[0].name : `${files.length} files`,
+            fileCount: files.length,
+            progress: 0
+        });
+
+        this._pasteIngestQueue.enqueue({
+            files: files,
+            sequence: sequence,
+            storeEntryId: storeEntry.id,
+            sessionId: this._pasteSessionId
+        });
+    }
+
+    async _ingestPastedFiles({files, sequence, storeEntryId, sessionId}) {
+        const store = this._transferQueueStore;
+        const acceptedFiles = [];
+        let duplicateCount = 0;
+
+        for (const file of files) {
+            let fingerprint;
+            try {
+                fingerprint = await TransferQueueCore.fingerprintBlob(file);
+            } catch (error) {
+                console.error('Could not fingerprint pasted file:', error);
+                fingerprint = `fallback:${file.name}:${file.size}:${file.lastModified || 0}:${file.type || ''}`;
+            }
+
+            if (this.shareMode.pasteKeys.has(fingerprint)) {
+                duplicateCount += 1;
+                continue;
+            }
+
+            this.shareMode.pasteKeys.add(fingerprint);
+            acceptedFiles.push(file);
+        }
+
+        if (sessionId !== this._pasteSessionId) {
+            store.update(storeEntryId, {
+                status: TransferQueueCore.QUEUE_STATUS.CANCELLED,
+                progress: 1
+            });
+            return {acceptedCount: 0, duplicateCount};
+        }
+
+        if (acceptedFiles.length === 0) {
+            store.update(storeEntryId, {
+                status: TransferQueueCore.QUEUE_STATUS.DUPLICATE,
+                progress: 1,
+                message: 'Duplicate clipboard content was merged'
+            });
+            return {acceptedCount: 0, duplicateCount};
+        }
+
+        const job = {
+            id: storeEntryId,
+            sequence: sequence,
+            files: acceptedFiles.slice()
+        };
+
+        if (!this.shareMode.active) {
+            this.shareMode.pasteJobs = [job];
+            // Use a separate aggregate array so later paste appends cannot mutate
+            // the first queued job's file list.
+            await this._activateShareMode(acceptedFiles.slice());
+        } else {
+            this.shareMode.pasteJobs.push(job);
+            this.shareMode.files.push(...acceptedFiles);
+            this._refreshShareModeSummary();
+        }
+
+        store.update(storeEntryId, {
+            direction: TransferQueueCore.QUEUE_DIRECTION.PASTE,
+            status: TransferQueueCore.QUEUE_STATUS.READY,
+            progress: 1,
+            name: acceptedFiles.length === 1 ? acceptedFiles[0].name : `${acceptedFiles.length} files`,
+            duplicateCount
+        });
+
+        return {acceptedCount: acceptedFiles.length, duplicateCount};
+    }
+
+    _refreshShareModeSummary() {
+        const files = this.shareMode.files;
+        if (files.length === 0) return;
+
+        const descriptor = this._getShareModeDescriptor(files, "");
+
+        if (descriptor.descriptorOther) {
+            this.$shareModeDescriptorOther.innerText = descriptor.descriptorOther;
+            this.$shareModeDescriptorOther.removeAttribute('hidden');
+        }
+
+        this.$xInstructions.setAttribute('desktop', descriptor.desktop);
+        this.$xInstructions.setAttribute('mobile', descriptor.mobile);
+        this.$shareModeDescriptorItem.innerText = descriptor.descriptorItem;
+        this.shareMode.descriptor = descriptor.descriptorComplete;
+
+        Events.fire('share-mode-changed', {
+            active: true,
+            descriptor: descriptor.descriptorComplete
+        });
+    }
+
+    _getShareModeDescriptor(files = [], text = "") {
+        const andOtherFilesPlural = Localization.getTranslation("instructions.activate-share-mode-and-other-files-plural", null, {count: files.length-1});
+        const andOtherFiles = Localization.getTranslation("instructions.activate-share-mode-and-other-file");
+
+        let descriptorComplete, descriptorItem, descriptorOther, descriptorInstructions;
+
+        if (files.length > 2) {
+            descriptorItem = files[0].name;
+            descriptorOther = andOtherFilesPlural;
+            descriptorComplete = `${descriptorItem} ${descriptorOther}`;
+        }
+        else if (files.length === 2) {
+            descriptorItem = files[0].name;
+            descriptorOther = andOtherFiles;
+            descriptorComplete = `${descriptorItem} ${descriptorOther}`;
+        }
+        else if (files.length === 1) {
+            descriptorItem = files[0].name;
+            descriptorComplete = descriptorItem;
+        }
+        else {
+            descriptorItem = text.replace(/\s/g," ");
+            descriptorComplete = Localization.getTranslation("instructions.activate-share-mode-shared-text");
+        }
+
+        if (files.length > 0) {
+            descriptorInstructions = files.length > 1
+                ? Localization.getTranslation("instructions.activate-share-mode-shared-files-plural", null, {count: files.length})
+                : Localization.getTranslation("instructions.activate-share-mode-shared-file");
+        }
+        else {
+            descriptorInstructions = Localization.getTranslation("instructions.activate-share-mode-shared-text");
+        }
+
+        return {
+            descriptorComplete,
+            descriptorItem,
+            descriptorOther,
+            descriptorInstructions,
+            desktop: Localization.getTranslation("instructions.x-instructions-share-mode_desktop", null, {descriptor: descriptorInstructions}),
+            mobile: Localization.getTranslation("instructions.x-instructions-share-mode_mobile", null, {descriptor: descriptorInstructions})
+        };
     }
 
     async _activateShareMode(files = [], text = "") {
@@ -357,6 +528,9 @@ class PeersUI {
         this.shareMode.descriptor = "";
         this.shareMode.files = [];
         this.shareMode.text = "";
+        this.shareMode.pasteJobs = [];
+        this.shareMode.pasteKeys = new Set();
+        this._pasteSessionId += 1;
 
         Events.off('share-mode-pointerdown', this._activateCallback);
 
@@ -383,23 +557,45 @@ class PeersUI {
         Events.fire('share-mode-changed', { active: false });
     }
 
-    _sendShareData(e) {
+    async _sendShareData(e) {
         // send the shared file/text content
         const peerId = e.detail.peerId;
+        // Wait for content fingerprints and ordered paste ingestion to finish
+        // so the queue handed to the peer matches the paste order.
+        await this._pasteIngestQueue.drain();
+
         const files = this.shareMode.files;
         const text = this.shareMode.text;
 
+        if (!this.shareMode.active) return;
+
         if (files.length > 0) {
-            Events.fire('files-selected', {
-                files: files,
-                to: peerId
-            });
+
+            const jobs = this.shareMode.pasteJobs.length > 0
+                ? this.shareMode.pasteJobs.map(job => ({
+                    id: job.id,
+                    sequence: job.sequence,
+                    files: [...job.files]
+                }))
+                : [{id: null, sequence: 0, files: [...files]}];
+
+            for (const job of jobs) {
+                Events.fire('files-selected', {
+                    files: job.files,
+                    to: peerId,
+                    queueId: job.id,
+                    pasteSequence: job.sequence
+                });
+            }
+
+            await this._deactivateShareMode();
         }
         else if (text.length > 0) {
             Events.fire('send-text', {
                 text: text,
                 to: peerId
             });
+            await this._deactivateShareMode();
         }
     }
 }
@@ -896,6 +1092,11 @@ class ReceiveFileDialog extends ReceiveDialog {
 
         Events.on('files-received', e => this._onFilesReceived(e.detail.peerId, e.detail.files, e.detail.imagesOnly, e.detail.totalSize));
         this._filesQueue = [];
+        this._saveNameAllocator = new TransferQueueCore.UniqueNameAllocator();
+        this._autoSaveQueue = new TransferQueueCore.OrderedQueue({
+            name: 'receive-auto-save',
+            process: payload => this._autoSaveReceivedBatch(payload)
+        });
     }
 
     async _onFilesReceived(peerId, files, imagesOnly, totalSize) {
@@ -915,7 +1116,126 @@ class ReceiveFileDialog extends ReceiveDialog {
 
         window.blop.play();
 
+        const saveEntry = window.TransferQueueCore.transferQueueStore.add({
+            direction: TransferQueueCore.QUEUE_DIRECTION.RECEIVE,
+            status: TransferQueueCore.QUEUE_STATUS.SAVING,
+            name: files.length === 1 ? files[0].name : `${files.length} files`,
+            fileCount: files.length,
+            peerId: peerId,
+            totalSize: totalSize
+        });
+        const saveJob = this._autoSaveQueue.enqueue({
+            files: files,
+            saveEntryId: saveEntry.id,
+            peerId: peerId,
+            totalSize: totalSize
+        });
+        saveJob.promise.catch(() => {
+            // Failure is already recorded on the queue entry and UI store.
+        });
+
         await this._nextFiles();
+    }
+
+    async _autoSaveReceivedBatch({files, saveEntryId}) {
+        const store = window.TransferQueueCore.transferQueueStore;
+        try {
+            const savedNames = files.length === 1 || this._hasDuplicateFileNames(files)
+                ? await this._saveFilesIndividuallyWithUniqueNames(files)
+                : [await this._saveFilesAsZip(files)];
+
+            store.update(saveEntryId, {
+                status: TransferQueueCore.QUEUE_STATUS.COMPLETED,
+                progress: 1,
+                savedName: savedNames.join(', '),
+                savedNames: savedNames
+            });
+            return {savedNames};
+        } catch (error) {
+            console.error('Automatic save failed:', error);
+            store.update(saveEntryId, {
+                status: TransferQueueCore.QUEUE_STATUS.FAILED,
+                progress: 1,
+                error: error?.message || String(error)
+            });
+            throw error;
+        }
+    }
+
+    _hasDuplicateFileNames(files) {
+        const names = new Set();
+        for (const file of files) {
+            const name = TransferQueueCore.getFileNameParts(file.name).stem +
+                TransferQueueCore.getFileNameParts(file.name).extension;
+            const comparison = name.toLowerCase();
+            if (names.has(comparison)) return true;
+            names.add(comparison);
+        }
+        return false;
+    }
+
+    async _saveFilesIndividuallyWithUniqueNames(files) {
+        const savedNames = [];
+        for (const file of files) {
+            savedNames.push(await this._saveFileWithUniqueName(file));
+        }
+        return savedNames;
+    }
+
+    async _saveFileWithUniqueName(file) {
+        // Space programmatic download dispatches so Chromium's multiple-download
+        // throttling does not drop later queue items. The queue itself remains FIFO.
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const fileName = await this._saveNameAllocator.allocate(file.name || 'file');
+        const objectUrl = URL.createObjectURL(file);
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = fileName;
+        anchor.rel = 'noopener';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+
+        // The browser starts the download synchronously enough for the blob URL
+        // to remain valid; revoke it after a delay instead of leaking it.
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+        return fileName;
+    }
+
+    async _saveFilesAsZip(files, peerId = '') {
+        zipper.createNewZipWriter();
+        let bytesCompleted = 0;
+        const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+
+        for (const file of files) {
+            await zipper.addFile(file, {
+                onprogress: progress => {
+                    Events.fire('set-progress', {
+                        peerId: this.correspondingPeerId || peerId,
+                        progress: (bytesCompleted + progress * file.size) / totalSize,
+                        status: 'process'
+                    });
+                }
+            });
+            bytesCompleted += file.size;
+        }
+
+        const url = await zipper.getBlobURL();
+        const now = new Date();
+        const filenameDownload = `PairDrop_files_${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.zip`;
+        const fileName = await this._saveNameAllocator.allocate(filenameDownload);
+
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        anchor.rel = 'noopener';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return fileName;
     }
 
     async _nextFiles() {
@@ -988,7 +1308,7 @@ class ReceiveFileDialog extends ReceiveDialog {
         }
 
         let downloadZipped = false;
-        if (files.length > 1) {
+        if (files.length > 1 && !this._hasDuplicateFileNames(files)) {
             downloadZipped = true;
             try {
                 let bytesCompleted = 0;
@@ -1026,15 +1346,15 @@ class ReceiveFileDialog extends ReceiveDialog {
 
         this.$downloadBtn.removeAttribute('disabled');
         this.$downloadBtn.innerText = Localization.getTranslation("dialogs.download");
-        this.$downloadBtn.onclick = _ => {
+        this.$downloadBtn.onclick = async _ => {
             if (downloadZipped) {
                 let tmpZipBtn = document.createElement("a");
-                tmpZipBtn.download = filenameDownload;
+                tmpZipBtn.download = await this._saveNameAllocator.allocate(filenameDownload);
                 tmpZipBtn.href = url;
                 tmpZipBtn.click();
             }
             else {
-                this._downloadFilesIndividually(files);
+                await this._downloadFilesIndividually(files);
             }
 
             if (!canShare) {
@@ -1060,9 +1380,8 @@ class ReceiveFileDialog extends ReceiveDialog {
             if (canShare) {
                 this.$shareBtn.click();
             }
-            else {
-                this.$downloadBtn.click();
-            }
+            // Desktop automatic saving is handled by the ordered receive queue
+            // so rapid transfers keep their paste/receive order and unique names.
         }, 500);
 
         this.createPreviewElement(files[0])
@@ -1077,12 +1396,9 @@ class ReceiveFileDialog extends ReceiveDialog {
             .catch(r => console.error(r));
     }
 
-    _downloadFilesIndividually(files) {
-        let tmpBtn = document.createElement("a");
-        for (let i=0; i<files.length; i++) {
-            tmpBtn.download = files[i].name;
-            tmpBtn.href = URL.createObjectURL(files[i]);
-            tmpBtn.click();
+    async _downloadFilesIndividually(files) {
+        for (const file of files) {
+            await this._saveFileWithUniqueName(file);
         }
     }
 

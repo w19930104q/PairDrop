@@ -181,5 +181,24 @@
         "waiting": "请等待…",
         "transferring": "传输中…",
         "processing": "处理中…"
+    },
+    "transfer_queue": {
+        "title": "传输队列",
+        "direction_paste": "粘贴",
+        "direction_send": "发送",
+        "direction_receive": "接收",
+        "direction_save": "保存",
+        "status_queued": "排队中",
+        "status_preparing": "准备中",
+        "status_hashing": "正在校验内容",
+        "status_ready": "待发送",
+        "status_running": "执行中",
+        "status_transferring": "传输中",
+        "status_saving": "保存中",
+        "status_completed": "已完成",
+        "status_failed": "失败",
+        "status_duplicate": "重复内容已跳过",
+        "status_cancelled": "已取消",
+        "unnamed_file": "未命名文件"
     }
 }

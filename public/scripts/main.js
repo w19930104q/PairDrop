@@ -10,6 +10,8 @@ class PairDrop {
             "styles/styles-deferred.css"
         ];
         this.deferredScripts = [
+            "scripts/transfer-queue-core.mjs",
+            "scripts/transfer-queue-panel.js",
             "scripts/browser-tabs-connector.js",
             "scripts/util.js",
             "scripts/network.js",
@@ -144,6 +146,7 @@ class PairDrop {
     loadScript(url) {
         return new Promise((resolve, reject) => {
             let script = document.createElement("script");
+            if (url.endsWith('.mjs')) script.type = "module";
             script.src = url;
             script.onload = resolve;
             script.onerror = reject;
@@ -165,6 +168,8 @@ class PairDrop {
     }
 
     async hydrate() {
+        window.pairDrop = this;
+        this.transferQueuePanel = new TransferQueuePanel(window.TransferQueueCore.transferQueueStore);
         this.aboutUI = new AboutUI();
         this.peersUI = new PeersUI();
         this.languageSelectDialog = new LanguageSelectDialog();

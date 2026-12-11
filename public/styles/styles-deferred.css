@@ -684,6 +684,99 @@ x-dialog .dialog-subheader {
     background-position: center;
 }
 
+.shr-panel .file-queue {
+    width: min(420px, calc(100vw - 32px));
+    margin-top: 6px;
+}
+
+.file-queue-header {
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 4px 4px;
+    font-size: 12px;
+    opacity: 0.85;
+}
+
+.file-queue-viewport {
+    position: relative;
+    height: 174px;
+    max-height: 30vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.14);
+}
+
+.file-queue-spacer {
+    width: 1px;
+    pointer-events: none;
+}
+
+.file-queue-item {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 58px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    border: 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.08);
+    color: white;
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.file-queue-item:hover,
+.file-queue-item:focus {
+    background: rgba(255, 255, 255, 0.18);
+    outline: none;
+}
+
+.file-queue-thumb {
+    flex: 0 0 auto;
+    width: 40px;
+    height: 40px;
+    border-radius: 6px;
+    background-color: white;
+    background-size: cover;
+    background-position: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--primary-color);
+}
+
+.file-queue-thumb svg {
+    width: 28px;
+    height: 28px;
+}
+
+.file-queue-info {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.file-queue-name,
+.file-queue-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.file-queue-name {
+    font-weight: 700;
+}
+
+.file-queue-meta {
+    font-size: 12px;
+    opacity: 0.78;
+}
+
 .shr-panel .btn {
     height: 36px;
 }
@@ -814,4 +907,40 @@ x-dialog a {
     max-height: 40vh;
     margin: auto;
     display: block;
+}
+
+.file-detail-preview:empty {
+    display: none;
+}
+
+.file-detail-preview img,
+.file-detail-preview audio,
+.file-detail-preview video {
+    max-width: min(100%, 520px);
+    max-height: 36vh;
+    margin: 0 auto 12px;
+}
+
+.file-detail-meta {
+    width: min(520px, calc(100vw - 64px));
+    margin: 0 auto 12px;
+}
+
+.file-detail-meta div {
+    display: flex;
+    justify-content: space-between;
+    gap: 18px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--bg-color-secondary);
+}
+
+.file-detail-meta dt {
+    opacity: 0.65;
+}
+
+.file-detail-meta dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: right;
 }

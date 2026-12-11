@@ -437,8 +437,12 @@ class Peer {
         let header = [];
         let totalSize = 0;
         let imagesOnly = true
+        const metadataBatchSize = 25;
         for (let i=0; i<files.length; i++) {
-            Events.fire('set-progress', {peerId: this._peerId, progress: 0.8*i/files.length, status: 'prepare'})
+            if (i % metadataBatchSize === 0) {
+                Events.fire('set-progress', {peerId: this._peerId, progress: 0.8*i/files.length, status: 'prepare'})
+                await waitForNextFrame();
+            }
             header.push({
                 name: files[i].name,
                 mime: files[i].type,
@@ -1082,7 +1086,21 @@ class PeersManager {
     }
 
     async _onFilesSelected(message) {
-        let files = mime.addMissingMimeTypesToFiles([...message.files]);
+        const files = [...message.files];
+        const mimeBatchSize = 25;
+        for (let index = 0; index < files.length; index++) {
+            if (!files[index].type) {
+                files[index] = new File(
+                    [files[index]],
+                    files[index].name,
+                    {type: mime.guessMimeByFilename(files[index].name) || "application/octet-stream"}
+                );
+            }
+
+            if ((index + 1) % mimeBatchSize === 0 && index + 1 < files.length) {
+                await waitForNextFrame();
+            }
+        }
         await this.peers[message.to].requestFileTransfer(files);
     }
 

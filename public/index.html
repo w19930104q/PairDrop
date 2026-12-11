@@ -135,6 +135,15 @@
                     <span class="descriptor-other" hidden></span>
                 </div>
             </div>
+            <div class="file-queue column" hidden>
+                <div class="file-queue-header row">
+                    <span class="file-queue-count"></span>
+                    <span class="file-queue-hint" data-i18n-key="dialogs.file-queue-detail-hint" data-i18n-attrs="text">Click a file for details</span>
+                </div>
+                <div class="file-queue-viewport" role="list" data-i18n-key="dialogs.file-queue-aria" data-i18n-attrs="aria-label" aria-label="Selected files">
+                    <div class="file-queue-spacer"></div>
+                </div>
+            </div>
             <div class="center btn-row wrap">
                 <div class="cancel-btn btn btn-small btn-rounded btn-dark text-white" data-i18n-key="header.cancel-share-mode" data-i18n-attrs="text"></div>
                 <div class="edit-btn btn btn-small btn-rounded btn-dark text-white" data-i18n-key="header.edit-share-mode" data-i18n-attrs="text" hidden></div>
@@ -543,6 +552,38 @@
                 </x-paper>
             </x-background>
         </form>
+    </x-dialog>
+    <!-- File Detail Dialog -->
+    <x-dialog id="file-detail-dialog">
+        <x-background class="full center">
+            <x-paper shadow="2">
+                <div class="row center p-2">
+                    <h2 class="dialog-title" data-i18n-key="dialogs.file-detail-title" data-i18n-attrs="text">File details</h2>
+                </div>
+                <div class="center file-detail-preview"></div>
+                <dl class="file-detail-meta">
+                    <div>
+                        <dt data-i18n-key="dialogs.file-detail-name" data-i18n-attrs="text">Name</dt>
+                        <dd class="file-detail-name"></dd>
+                    </div>
+                    <div>
+                        <dt data-i18n-key="dialogs.file-detail-type" data-i18n-attrs="text">Type</dt>
+                        <dd class="file-detail-type"></dd>
+                    </div>
+                    <div>
+                        <dt data-i18n-key="dialogs.file-detail-size" data-i18n-attrs="text">Size</dt>
+                        <dd class="file-detail-size"></dd>
+                    </div>
+                    <div>
+                        <dt data-i18n-key="dialogs.file-detail-modified" data-i18n-attrs="text">Modified</dt>
+                        <dd class="file-detail-modified"></dd>
+                    </div>
+                </dl>
+                <div class="row-reverse center btn-row wrap">
+                    <button class="btn btn-rounded btn-grey" type="button" data-i18n-key="dialogs.close" data-i18n-attrs="text" close>Close</button>
+                </div>
+            </x-paper>
+        </x-background>
     </x-dialog>
     <!-- Receive Request Dialog -->
     <x-dialog id="receive-request-dialog">

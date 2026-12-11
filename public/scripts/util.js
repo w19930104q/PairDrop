@@ -474,6 +474,55 @@ async function fileToBlob (file) {
     return new Blob([new Uint8Array(await file.arrayBuffer())], {type: file.type});
 }
 
+function waitForNextFrame() {
+    return new Promise(resolve => requestAnimationFrame(() => resolve()));
+}
+
+function getThumbnailObjectURL(file, maxWidth = 96, maxHeight = 96, quality = 0.72) {
+    return new Promise(async (resolve, reject) => {
+        let sourceUrl;
+        try {
+            if (!file.type || file.type.split('/')[0] !== 'image' || file.type === 'image/svg+xml') {
+                reject(new Error(`Thumbnails are not supported for type ${file.type}`));
+                return;
+            }
+
+            if (file.type === "image/heif" || file.type === "image/heic") {
+                reject(new Error(`Hotfix: Converting of HEIC/HEIF images currently disabled.`));
+                return;
+            }
+
+            sourceUrl = URL.createObjectURL(file);
+            const image = new Image();
+            if ('decoding' in image) image.decoding = 'async';
+            image.src = sourceUrl;
+
+            await image.decode();
+
+            const scale = Math.min(1, maxWidth / image.width, maxHeight / image.height);
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(image.width * scale));
+            canvas.height = Math.max(1, Math.round(image.height * scale));
+
+            canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+            canvas.toBlob(blob => {
+                if (!blob) {
+                    URL.revokeObjectURL(sourceUrl);
+                    reject(new Error(`Could not create an image thumbnail from type ${file.type}`));
+                    return;
+                }
+                const thumbnailUrl = URL.createObjectURL(blob);
+                URL.revokeObjectURL(sourceUrl);
+                resolve(thumbnailUrl);
+            }, 'image/jpeg', quality);
+        } catch (e) {
+            if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+            console.error(e);
+            reject(new Error(`Could not create an image thumbnail from type ${file.type}`));
+        }
+    });
+}
+
 function getThumbnailAsDataUrl(file, width = undefined, height = undefined, quality = 0.7) {
     return new Promise(async (resolve, reject) => {
         try {
@@ -491,11 +540,12 @@ function getThumbnailAsDataUrl(file, width = undefined, height = undefined, qual
             }
 
             let imageUrl = URL.createObjectURL(file);
-
-            let image = new Image();
-            image.src = imageUrl;
-
-            await waitUntilImageIsLoaded(imageUrl);
+            let image = await new Promise((resolve, reject) => {
+                const loadedImage = new Image();
+                loadedImage.onload = () => resolve(loadedImage);
+                loadedImage.onerror = () => reject(new Error('Image failed to load.'));
+                loadedImage.src = imageUrl;
+            });
 
             let imageWidth = image.width;
             let imageHeight = image.height;
@@ -523,45 +573,14 @@ function getThumbnailAsDataUrl(file, width = undefined, height = undefined, qual
             ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
 
             let dataUrl = canvas.toDataURL("image/jpeg", quality);
+            URL.revokeObjectURL(imageUrl);
             resolve(dataUrl);
         } catch (e) {
+            if (typeof imageUrl !== 'undefined') URL.revokeObjectURL(imageUrl);
             console.error(e);
             reject(new Error(`Could not create an image thumbnail from type ${file.type}`));
         }
     })
-}
-
-// Resolves returned promise when image is loaded and throws error if image cannot be shown
-function waitUntilImageIsLoaded(imageUrl, timeout = 10000) {
-    return new Promise((resolve, reject) => {
-        let image = new Image();
-        image.src = imageUrl;
-
-        const onLoad = () => {
-            cleanup();
-            resolve();
-        };
-
-        const onError = () => {
-            cleanup();
-            reject(new Error('Image failed to load.'));
-        };
-
-        const cleanup = () => {
-            clearTimeout(timeoutId);
-            image.onload = null;
-            image.onerror = null;
-            URL.revokeObjectURL(imageUrl);
-        };
-
-        const timeoutId = setTimeout(() => {
-            cleanup();
-            reject(new Error('Image loading timed out.'));
-        }, timeout);
-
-        image.onload = onLoad;
-        image.onerror = onError;
-    });
 }
 
 async function decodeBase64Files(base64) {

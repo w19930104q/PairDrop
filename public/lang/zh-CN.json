@@ -107,7 +107,16 @@
         "paired-device-removed": "已删除配对的设备。",
         "share-text-title": "分享文本消息",
         "share-text-subtitle": "发送前编辑消息：",
-        "base64-title-text": "分享文本"
+        "base64-title-text": "分享文本",
+        "file-queue-files": "{{count}} 个文件",
+        "file-queue-aria": "已选择的文件",
+        "file-queue-detail-hint": "点击文件查看详情",
+        "file-detail-title": "文件详情",
+        "file-detail-name": "名称",
+        "file-detail-type": "类型",
+        "file-detail-size": "大小",
+        "file-detail-modified": "修改时间",
+        "file-detail-unknown": "未知"
     },
     "about": {
         "faq_title": "常见问题",

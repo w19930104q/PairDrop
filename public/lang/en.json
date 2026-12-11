@@ -107,7 +107,16 @@
         "share-text-title": "Share Text Message",
         "share-text-subtitle": "Edit message before sending:",
         "share-text-checkbox": "Always show this dialog when sharing text",
-        "close-toast_title": "Close notification"
+        "close-toast_title": "Close notification",
+        "file-queue-files": "{{count}} files",
+        "file-queue-aria": "Selected files",
+        "file-queue-detail-hint": "Click a file for details",
+        "file-detail-title": "File details",
+        "file-detail-name": "Name",
+        "file-detail-type": "Type",
+        "file-detail-size": "Size",
+        "file-detail-modified": "Modified",
+        "file-detail-unknown": "Unknown"
     },
     "about": {
         "close-about_aria-label": "Close About PairDrop",

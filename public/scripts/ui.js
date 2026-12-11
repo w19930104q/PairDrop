@@ -1,3 +1,338 @@
+class FileQueueUI {
+
+    constructor() {
+        this.$queue = $$('.shr-panel .file-queue');
+        this.$viewport = $$('.shr-panel .file-queue-viewport');
+        this.$spacer = $$('.shr-panel .file-queue-spacer');
+        this.$count = $$('.shr-panel .file-queue-count');
+        this.$detailDialog = $('file-detail-dialog');
+        this.$detailPreview = $$('.file-detail-preview');
+        this.$detailName = $$('.file-detail-name');
+        this.$detailType = $$('.file-detail-type');
+        this.$detailSize = $$('.file-detail-size');
+        this.$detailModified = $$('.file-detail-modified');
+
+        this.ITEM_HEIGHT = 58;
+        this.OVERSCAN = 6;
+        this.files = [];
+        this.rows = new Map();
+        this.thumbnailUrls = new Map();
+        this.visibleIndexes = new Set();
+        this.thumbnailQueue = [];
+        this.runningThumbnailIndexes = new Set();
+        this.maxThumbnailJobs = 2;
+        this.detailObjectUrl = null;
+        this.queueGeneration = 0;
+        this.thumbnailJobs = 0;
+
+        this._onScroll = () => this._renderWindow();
+        this._onResize = () => this._renderWindow();
+        this._onClick = e => {
+            const row = e.target.closest('.file-queue-item');
+            if (!row) return;
+            this._showDetails(Number(row.dataset.index));
+        };
+        this._onKeyDown = e => {
+            if (e.key === 'Escape' && this.$detailDialog.hasAttribute('show')) {
+                this._hideDetails();
+            }
+        };
+
+        this.$viewport.addEventListener('scroll', this._onScroll, {passive: true});
+        if (window.ResizeObserver) {
+            this.resizeObserver = new ResizeObserver(this._onResize);
+            this.resizeObserver.observe(this.$viewport);
+        }
+        else {
+            Events.on('resize', this._onResize);
+        }
+        this.$viewport.addEventListener('click', this._onClick);
+        this.$detailDialog.querySelectorAll('[close]').forEach(button => {
+            button.addEventListener('click', () => {
+                if (this.$detailDialog.hasAttribute('show')) this._hideDetails();
+            });
+        });
+        Events.on('keydown', this._onKeyDown);
+
+        if (window.IntersectionObserver) {
+            this.observer = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    const index = Number(entry.target.dataset.index);
+                    if (entry.isIntersecting) {
+                        this.visibleIndexes.add(index);
+                        this._requestThumbnail(index, entry.target);
+                    }
+                    else {
+                        this.visibleIndexes.delete(index);
+                        this._releaseThumbnail(index);
+                    }
+                }
+            }, {
+                root: this.$viewport,
+                rootMargin: '100px 0px',
+                threshold: 0.01
+            });
+        }
+    }
+
+    setFiles(files) {
+        this._destroyRows();
+        const generation = this.queueGeneration;
+        this.files = [...files];
+
+        if (!this.files.length) {
+            this.$queue.hidden = true;
+            this.$count.textContent = '';
+            return;
+        }
+
+        this.$count.textContent = Localization.getTranslation("dialogs.file-queue-files", null, {count: this.files.length});
+        this.$queue.hidden = false;
+        this.$viewport.scrollTop = 0;
+        this.$spacer.style.height = `${this.files.length * this.ITEM_HEIGHT}px`;
+        this._renderWindow();
+
+        requestAnimationFrame(() => {
+            if (generation === this.queueGeneration && !this.observer) this._loadVisibleThumbnails();
+        });
+    }
+
+    _destroyRows() {
+        this.queueGeneration++;
+        this.thumbnailQueue.length = 0;
+        this.runningThumbnailIndexes.clear();
+        this.thumbnailJobs = 0;
+        this.visibleIndexes.clear();
+        if (this.observer) this.observer.disconnect();
+        for (const row of this.rows.values()) {
+            row.remove();
+        }
+        this.rows.clear();
+        this._releaseAllThumbnails();
+    }
+
+    destroy() {
+        this._hideDetails();
+        this._destroyRows();
+        if (this.resizeObserver) this.resizeObserver.disconnect();
+        else Events.off('resize', this._onResize);
+        this.files = [];
+        this.$queue.hidden = true;
+        this.$viewport.scrollTop = 0;
+        this.$spacer.style.height = '0';
+        this.$count.textContent = '';
+    }
+
+    _visibleRange() {
+        const start = Math.max(0, Math.floor(this.$viewport.scrollTop / this.ITEM_HEIGHT) - this.OVERSCAN);
+        const visibleCount = Math.ceil(this.$viewport.clientHeight / this.ITEM_HEIGHT) + 1;
+        const end = Math.min(this.files.length, start + visibleCount + this.OVERSCAN * 2);
+        return {start, end};
+    }
+
+    _renderWindow() {
+        if (!this.files.length) return;
+
+        const {start, end} = this._visibleRange();
+        if (start >= end) return;
+        const nextIndexes = new Set();
+        for (let index = start; index < end; index++) {
+            nextIndexes.add(index);
+        }
+
+        for (const [index, row] of this.rows) {
+            if (!nextIndexes.has(index)) {
+                if (this.observer) this.observer.unobserve(row);
+                row.remove();
+                this.rows.delete(index);
+                this.visibleIndexes.delete(index);
+                this.thumbnailQueue = this.thumbnailQueue.filter(job => job.index !== index);
+                this._releaseThumbnail(index);
+            }
+        }
+
+        const retainedIndexes = new Set(this.rows.keys());
+        this.thumbnailQueue = this.thumbnailQueue.filter(job => retainedIndexes.has(job.index));
+
+        const fragment = document.createDocumentFragment();
+        for (let index = start; index < end; index++) {
+            if (this.rows.has(index)) continue;
+            const row = this._createRow(index);
+            this.rows.set(index, row);
+            fragment.appendChild(row);
+            if (!this.observer) {
+                this.visibleIndexes.add(index);
+                this._requestThumbnail(index, row);
+            }
+        }
+        this.$viewport.appendChild(fragment);
+
+        if (this.observer) {
+            for (let index = start; index < end; index++) {
+                this.observer.observe(this.rows.get(index));
+            }
+        }
+    }
+
+    _createRow(index) {
+        const file = this.files[index];
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'file-queue-item row';
+        row.dataset.index = index;
+        row.style.top = `${index * this.ITEM_HEIGHT}px`;
+        row.setAttribute('role', 'listitem');
+        row.title = file.name;
+
+        const thumbnail = document.createElement('span');
+        thumbnail.className = 'file-queue-thumb file-thumb';
+
+        const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+        use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#file');
+        icon.appendChild(use);
+        thumbnail.appendChild(icon);
+
+        const info = document.createElement('span');
+        info.className = 'file-queue-info column';
+
+        const name = document.createElement('span');
+        name.className = 'file-queue-name';
+        name.textContent = file.name;
+
+        const meta = document.createElement('span');
+        meta.className = 'file-queue-meta';
+        meta.textContent = this._formatFileSize(file.size);
+
+        info.append(name, meta);
+        row.append(thumbnail, info);
+
+        const cachedUrl = this.thumbnailUrls.get(index);
+        if (cachedUrl) this._applyThumbnail(row, cachedUrl);
+
+        return row;
+    }
+
+    _requestThumbnail(index, row = this.rows.get(index)) {
+        if (!row || !this._isImageFile(this.files[index]) || this.thumbnailUrls.has(index)) return;
+        if (this.thumbnailQueue.some(job => job.index === index) || this.runningThumbnailIndexes.has(index)) return;
+
+        this.thumbnailQueue.push({index, row});
+        this._processThumbnailQueue();
+    }
+
+    async _processThumbnailQueue() {
+        if (this.thumbnailJobs >= this.maxThumbnailJobs || !this.thumbnailQueue.length) return;
+
+        const job = this.thumbnailQueue.shift();
+        const generation = this.queueGeneration;
+        this.runningThumbnailIndexes.add(job.index);
+        this.thumbnailJobs++;
+        try {
+            const url = await getThumbnailObjectURL(this.files[job.index], 72, 72, 0.7);
+            if (generation !== this.queueGeneration) {
+                URL.revokeObjectURL(url);
+                return;
+            }
+            this.thumbnailUrls.set(job.index, url);
+            const currentRow = this.rows.get(job.index);
+            if (currentRow && this.visibleIndexes.has(job.index)) {
+                this._applyThumbnail(currentRow, url);
+            }
+            else {
+                this._releaseThumbnail(job.index);
+            }
+        }
+        catch (e) {
+            // Generic file icon remains available for unsupported or unreadable images.
+        }
+        finally {
+            this.runningThumbnailIndexes.delete(job.index);
+            this.thumbnailJobs--;
+            this._processThumbnailQueue();
+        }
+    }
+
+    _loadVisibleThumbnails() {
+        for (const [index, row] of this.rows) {
+            this._requestThumbnail(index, row);
+        }
+    }
+
+    _isImageFile(file) {
+        return !!file && file.type && file.type.split('/')[0] === 'image' && file.type !== 'image/svg+xml';
+    }
+
+    _applyThumbnail(row, url) {
+        const thumbnail = row.querySelector('.file-queue-thumb');
+        thumbnail.classList.add('image');
+        thumbnail.style.backgroundImage = `url("${url}")`;
+    }
+
+    _releaseThumbnail(index) {
+        const url = this.thumbnailUrls.get(index);
+        if (!url) return;
+        URL.revokeObjectURL(url);
+        this.thumbnailUrls.delete(index);
+
+        const row = this.rows.get(index);
+        if (row) {
+            const thumbnail = row.querySelector('.file-queue-thumb');
+            thumbnail.classList.remove('image');
+            thumbnail.style.backgroundImage = '';
+        }
+    }
+
+    _releaseAllThumbnails() {
+        for (const index of this.thumbnailUrls.keys()) {
+            this._releaseThumbnail(index);
+        }
+    }
+
+    _showDetails(index) {
+        const file = this.files[index];
+        if (!file) return;
+
+        const previewMime = file.type ? file.type.split('/')[0] : '';
+        const supportsPreview = this._isImageFile(file) || ['audio', 'video'].includes(previewMime);
+
+        this._hideDetails();
+        this.$detailName.textContent = file.name;
+        this.$detailType.textContent = file.type || Localization.getTranslation("dialogs.file-detail-unknown");
+        this.$detailSize.textContent = this._formatFileSize(file.size);
+        this.$detailModified.textContent = file.lastModified
+            ? new Date(file.lastModified).toLocaleString()
+            : Localization.getTranslation("dialogs.file-detail-unknown");
+
+        if (supportsPreview) {
+            this.detailObjectUrl = URL.createObjectURL(file);
+            const element = document.createElement(previewMime === 'image' ? 'img' : previewMime);
+            if (previewMime !== 'image') element.controls = true;
+            element.src = this.detailObjectUrl;
+            element.alt = file.name;
+            this.$detailPreview.appendChild(element);
+        }
+
+        this.$detailDialog.setAttribute('show', true);
+    }
+
+    _hideDetails() {
+        if (this.detailObjectUrl) {
+            URL.revokeObjectURL(this.detailObjectUrl);
+            this.detailObjectUrl = null;
+        }
+        this.$detailPreview.innerHTML = '';
+        this.$detailDialog.removeAttribute('show');
+    }
+
+    _formatFileSize(bytes) {
+        if (bytes >= 1073741824) return `${Math.round(bytes * 10 / 1073741824) / 10} GB`;
+        if (bytes >= 1048576) return `${Math.round(bytes / 1048576)} MB`;
+        if (bytes > 1024) return `${Math.round(bytes / 1024)} KB`;
+        return `${bytes} Bytes`;
+    }
+}
+
 class PeersUI {
 
     constructor() {
@@ -9,12 +344,13 @@ class PeersUI {
         this.$sharePanel = $$('.shr-panel');
         this.$shareModeImageThumb = $$('.shr-panel .image-thumb');
         this.$shareModeTextThumb = $$('.shr-panel .text-thumb');
-        this.$shareModeFileThumb = $$('.shr-panel .file-thumb');
+        this.$shareModeFileThumb = $$('.shr-panel > .row .file-thumb');
         this.$shareModeDescriptor = $$('.shr-panel .share-descriptor');
         this.$shareModeDescriptorItem = $$('.shr-panel .descriptor-item');
         this.$shareModeDescriptorOther = $$('.shr-panel .descriptor-other');
         this.$shareModeCancelBtn = $$('.shr-panel .cancel-btn');
         this.$shareModeEditBtn = $$('.shr-panel .edit-btn');
+        this.fileQueueUI = new FileQueueUI();
 
         this.peers = {};
 
@@ -42,6 +378,7 @@ class PeersUI {
 
         Events.on('paste', e => this._onPaste(e));
         Events.on('activate-share-mode', e => this._activateShareMode(e.detail.files, e.detail.text));
+        Events.on('files-selected', e => this._onFilesSelected(e), {capture: true});
         Events.on('translation-loaded', _ => this._reloadShareMode());
         Events.on('room-type-removed', e => this._onRoomTypeRemoved(e.detail.peerId, e.detail.roomType));
 
@@ -173,6 +510,34 @@ class PeersUI {
         this._redrawPeerRoomTypes(peerId)
     }
 
+    _onFilesSelected(event) {
+        const detail = event.detail;
+        if (this.shareMode.active || detail.skipQueue || !detail.files || !detail.files.length) return;
+        const peerId = detail.to;
+
+        // Show the bounded queue first. Network listeners handle the re-dispatched event below.
+        event.stopImmediatePropagation();
+        Events.fire('activate-share-mode', {
+            files: [...detail.files]
+        });
+
+        const sendOnActivation = e => {
+            Events.off('share-mode-changed', sendOnActivation);
+            if (!e.detail.active || !this.shareMode.files.length) return;
+            if (!peerId || !this.peers[peerId]) return;
+            const files = this.shareMode.files;
+            const active = this.shareMode.active;
+            Events.fire('files-selected', {
+                files,
+                to: peerId,
+                skipQueue: true
+            });
+            if (active && this.shareMode.files === files) this._deactivateShareMode();
+        };
+
+        Events.on('share-mode-changed', sendOnActivation);
+    }
+
     _onSetProgress(progress) {
         const $peer = $(progress.peerId);
         if (!$peer) return;
@@ -291,20 +656,8 @@ class PeersUI {
                 descriptorInstructions = Localization.getTranslation("instructions.activate-share-mode-shared-file");
             }
 
-            if (files[0].type.split('/')[0] === 'image') {
-                try {
-                    let imageUrl = await getThumbnailAsDataUrl(files[0], 80, null, 0.9);
-
-                    this.$shareModeImageThumb.style.backgroundImage = `url(${imageUrl})`;
-
-                    this.$shareModeImageThumb.removeAttribute('hidden');
-                } catch (e) {
-                    console.error(e);
-                    this.$shareModeFileThumb.removeAttribute('hidden');
-                }
-            } else {
-                this.$shareModeFileThumb.removeAttribute('hidden');
-            }
+            this.$shareModeFileThumb.removeAttribute('hidden');
+            this.fileQueueUI.setFiles(files);
         }
         else {
             this.$shareModeTextThumb.removeAttribute('hidden');
@@ -371,6 +724,8 @@ class PeersUI {
         this.$shareModeImageThumb.setAttribute('hidden', true);
         this.$shareModeFileThumb.setAttribute('hidden', true);
         this.$shareModeTextThumb.setAttribute('hidden', true);
+        this.$shareModeImageThumb.style.backgroundImage = '';
+        this.fileQueueUI.destroy();
 
         this.$shareModeDescriptorItem.innerHTML = "";
         this.$shareModeDescriptorItem.classList.remove('cursive');
@@ -392,7 +747,8 @@ class PeersUI {
         if (files.length > 0) {
             Events.fire('files-selected', {
                 files: files,
-                to: peerId
+                to: peerId,
+                skipQueue: true
             });
         }
         else if (text.length > 0) {
@@ -896,6 +1252,8 @@ class ReceiveFileDialog extends ReceiveDialog {
 
         Events.on('files-received', e => this._onFilesReceived(e.detail.peerId, e.detail.files, e.detail.imagesOnly, e.detail.totalSize));
         this._filesQueue = [];
+        this._previewObjectUrl = null;
+        this._downloadObjectUrls = [];
     }
 
     async _onFilesReceived(peerId, files, imagesOnly, totalSize) {
@@ -952,7 +1310,8 @@ class ReceiveFileDialog extends ReceiveDialog {
                     element.onerror = _ => {
                         reject(`${mime} preview could not be loaded from type ${file.type}`);
                     };
-                    element.src = URL.createObjectURL(file);
+                    this._previewObjectUrl = URL.createObjectURL(file);
+                    element.src = this._previewObjectUrl;
                 }
             } catch (e) {
                 reject(`preview could not be loaded from type ${file.type}`);
@@ -1006,6 +1365,7 @@ class ReceiveFileDialog extends ReceiveDialog {
                     bytesCompleted += files[i].size;
                 }
                 url = await zipper.getBlobURL();
+                this._downloadObjectUrls.push(url);
 
                 let now = new Date(Date.now());
                 let year = now.getFullYear().toString();
@@ -1020,6 +1380,10 @@ class ReceiveFileDialog extends ReceiveDialog {
                 filenameDownload = `PairDrop_files_${year+month+date}_${hours+minutes}.zip`;
             } catch (e) {
                 console.error(e);
+                if (url) {
+                    URL.revokeObjectURL(url);
+                    url = null;
+                }
                 downloadZipped = false;
             }
         }
@@ -1078,17 +1442,34 @@ class ReceiveFileDialog extends ReceiveDialog {
     }
 
     _downloadFilesIndividually(files) {
-        let tmpBtn = document.createElement("a");
         for (let i=0; i<files.length; i++) {
+            const tmpBtn = document.createElement("a");
+            const objectUrl = URL.createObjectURL(files[i]);
+            this._downloadObjectUrls.push(objectUrl);
             tmpBtn.download = files[i].name;
-            tmpBtn.href = URL.createObjectURL(files[i]);
+            tmpBtn.href = objectUrl;
             tmpBtn.click();
+            tmpBtn.remove();
         }
+        setTimeout(() => this._revokeDownloadObjectUrls(), 5000);
+    }
+
+    _revokeDownloadObjectUrls() {
+        this._downloadObjectUrls.forEach(url => URL.revokeObjectURL(url));
+        this._downloadObjectUrls = [];
+    }
+
+    _revokePreviewObjectUrl() {
+        if (!this._previewObjectUrl) return;
+        URL.revokeObjectURL(this._previewObjectUrl);
+        this._previewObjectUrl = null;
     }
 
     hide() {
         super.hide();
         setTimeout(async () => {
+            this._revokePreviewObjectUrl();
+            this._revokeDownloadObjectUrls();
             this.$shareBtn.setAttribute('hidden', true);
             this.$downloadBtn.setAttribute('disabled', true);
             this.$previewBox.innerHTML = '';

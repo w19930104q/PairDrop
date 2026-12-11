@@ -186,6 +186,9 @@ class ServerConnection {
             case 'public-room-left':
                 Events.fire('public-room-left');
                 break;
+            case 'text-history':
+                Events.fire('text-history', msg);
+                break;
             case 'request':
             case 'header':
             case 'partition':
@@ -698,6 +701,22 @@ class Peer {
         this.sendJSON({ type: 'text', text: unescaped });
     }
 
+    sendTextToServer(text) {
+        // RTC messages are sent peer-to-peer and bypass the server.
+        // Send an additional copy to the server, so that it can retain
+        // the message in the room history for peers that (re)join later.
+        const unescaped = btoa(unescape(encodeURIComponent(text)));
+        const roomType = this._getRoomTypes()[0];
+        this._server.send({
+            type: 'text',
+            text: unescaped,
+            to: this._peerId,
+            roomType: roomType,
+            roomId: this._roomIds[roomType],
+            persistOnly: true
+        });
+    }
+
     _onTextReceived(message) {
         if (!message.text) return;
         const escaped = decodeURIComponent(escape(atob(message.text)));
@@ -1009,6 +1028,7 @@ class PeersManager {
         Events.on('ws-disconnected', _ => this._onWsDisconnected());
         Events.on('ws-relay', e => this._onWsRelay(e.detail));
         Events.on('ws-config', e => this._onWsConfig(e.detail));
+        Events.on('text-history', e => this._onTextHistory(e.detail));
     }
 
     _onWsConfig(wsConfig) {
@@ -1087,7 +1107,30 @@ class PeersManager {
     }
 
     _onSendText(message) {
-        this.peers[message.to].sendText(message.text);
+        const peer = this.peers[message.to];
+        peer.sendText(message.text);
+
+        if (peer.rtcSupported) {
+            // message is sent via RTC and bypasses the server:
+            // send a copy to the server, so it retains the message for the room
+            peer.sendTextToServer(message.text);
+        }
+    }
+
+    _onTextHistory(message) {
+        if (!message.messages || !message.messages.length) return;
+
+        // display retained messages in the order they were sent
+        const messages = [...message.messages].sort((a, b) => a.seq - b.seq);
+        for (const historyMessage of messages) {
+            if (!historyMessage.text || !historyMessage.sender) continue;
+            const text = decodeURIComponent(escape(atob(historyMessage.text)));
+            Events.fire('text-received', {
+                text: text,
+                peerId: historyMessage.sender.id,
+                displayName: historyMessage.sender.displayName
+            });
+        }
     }
 
     _onPeerLeft(message) {

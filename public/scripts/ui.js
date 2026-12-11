@@ -2016,7 +2016,7 @@ class SendTextDialog extends Dialog {
 class ReceiveTextDialog extends Dialog {
     constructor() {
         super('receive-text-dialog');
-        Events.on('text-received', e => this._onText(e.detail.text, e.detail.peerId));
+        Events.on('text-received', e => this._onText(e.detail.text, e.detail.peerId, e.detail.displayName));
         this.$text = this.$el.querySelector('#text');
         this.$copy = this.$el.querySelector('#copy');
         this.$close = this.$el.querySelector('#close');
@@ -2046,9 +2046,9 @@ class ReceiveTextDialog extends Dialog {
         }
     }
 
-    _onText(text, peerId) {
+    _onText(text, peerId, displayName) {
         window.blop.play();
-        this._receiveTextQueue.push({text: text, peerId: peerId});
+        this._receiveTextQueue.push({text: text, peerId: peerId, displayName: displayName});
         this._setDocumentTitleMessages();
         changeFavicon("images/favicon-96x96-notification.png");
 
@@ -2061,14 +2061,21 @@ class ReceiveTextDialog extends Dialog {
         this._setDocumentTitleMessages();
         changeFavicon("images/favicon-96x96-notification.png");
 
-        let {text, peerId} = this._receiveTextQueue.shift();
-        this._showReceiveTextDialog(text, peerId);
+        let {text, peerId, displayName} = this._receiveTextQueue.shift();
+        this._showReceiveTextDialog(text, peerId, displayName);
     }
 
-    _showReceiveTextDialog(text, peerId) {
-        this.$displayName.innerText = $(peerId).ui._displayName();
+    _showReceiveTextDialog(text, peerId, displayName) {
+        const $peer = $(peerId);
         this.$displayName.classList.remove("badge-room-ip", "badge-room-secret", "badge-room-public-id");
-        this.$displayName.classList.add($(peerId).ui._badgeClassName());
+        if ($peer && $peer.ui) {
+            this.$displayName.innerText = $peer.ui._displayName();
+            this.$displayName.classList.add($peer.ui._badgeClassName());
+        }
+        else {
+            // sender is not online anymore (e.g. retained room message)
+            this.$displayName.innerText = displayName || "PairDrop";
+        }
 
         this.$text.innerText = text;
 
@@ -2487,7 +2494,7 @@ class Notifications {
         this.$headerNotificationButton.addEventListener('click', _ => this._requestPermission());
 
 
-        Events.on('text-received', e => this._messageNotification(e.detail.text, e.detail.peerId));
+        Events.on('text-received', e => this._messageNotification(e.detail.text, e.detail.peerId, e.detail.displayName));
         Events.on('files-received', e => this._downloadNotification(e.detail.files));
         Events.on('files-transfer-request', e => this._requestNotification(e.detail.request, e.detail.peerId));
     }
@@ -2530,9 +2537,12 @@ class Notifications {
         return notification;
     }
 
-    _messageNotification(message, peerId) {
+    _messageNotification(message, peerId, displayName) {
         if (document.visibilityState !== 'visible') {
-            const peerDisplayName = $(peerId).ui._displayName();
+            const $peer = $(peerId);
+            const peerDisplayName = $peer && $peer.ui
+                ? $peer.ui._displayName()
+                : displayName || "PairDrop";
             if (/^((https?:\/\/|www)[abcdefghijklmnopqrstuvwxyz0123456789\-._~:\/?#\[\]@!$&'()*+,;=]+)$/.test(message.toLowerCase())) {
                 const notification = this._notify(Localization.getTranslation("notifications.link-received", null, {name: peerDisplayName}), message);
                 this._bind(notification, _ => window.open(message, '_blank', "noreferrer"));

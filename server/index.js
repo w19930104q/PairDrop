@@ -69,6 +69,13 @@ else {
 }
 conf.rateLimit = rateLimit;
 
+// Retention of room text messages:
+// how many recent messages per room are kept for peers that (re)join
+conf.messageHistoryLimit = parseInt(process.env.MESSAGE_HISTORY_LIMIT) || 100;
+
+// how long (ms) retained messages are kept after the last peer left a room
+conf.messageHistoryTtl = parseInt(process.env.MESSAGE_HISTORY_TTL) || 10 * 60 * 1000;
+
 conf.buttons = {
     "donation_button": {
         "active": process.env.DONATION_BUTTON_ACTIVE,

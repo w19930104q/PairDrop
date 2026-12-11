@@ -14,12 +14,17 @@ export default class PairDropWsServer {
         this._roomSecrets = {}; // { pairKey: roomSecret }
         this._keepAliveTimers = {};
 
+        // Retained text messages per room:
+        // { roomId: { messages: [{sender, text, timestamp, seq}], seq: int, cleanupTimer: timeout } }
+        this._roomMessages = {};
+
         this._wss = new WebSocketServer({ server });
         this._wss.on('connection', (socket, request) => this._onConnection(new Peer(socket, request, conf)));
     }
 
     _onConnection(peer) {
         peer.socket.on('message', message => this._onMessage(peer, message));
+        peer.socket.on('close', () => this._onDisconnect(peer));
         peer.socket.onerror = e => console.error(e);
 
         this._keepAlive(peer);
@@ -99,7 +104,6 @@ export default class PairDropWsServer {
             case 'files-transfer-response':
             case 'file-transfer-complete':
             case 'message-transfer-complete':
-            case 'text':
             case 'display-name-changed':
             case 'ws-chunk':
                 // relay ws-fallback
@@ -109,7 +113,100 @@ export default class PairDropWsServer {
                 else {
                     console.log("Websocket fallback is not activated on this instance.")
                 }
+                break;
+            case 'text':
+                this._onTextMessage(sender, message);
+                break;
         }
+    }
+
+    _onTextMessage(sender, message) {
+        if (typeof message.text !== 'string' || !message.text.length) return;
+
+        const roomId = message.roomType === 'ip'
+            ? sender.ip
+            : message.roomId;
+
+        // only retain messages of rooms the sender has joined
+        if (!this._rooms[roomId] || !this._rooms[roomId][sender.id]) return;
+
+        // Retain message in the room history. The sequence number is assigned
+        // by the server on arrival, so its order matches the sending order.
+        const history = this._getRoomMessageHistory(roomId);
+        const entry = {
+            sender: {
+                id: sender.id,
+                rtcSupported: sender.rtcSupported,
+                displayName: sender.name.displayName,
+                deviceName: sender.name.deviceName
+            },
+            text: message.text,
+            timestamp: Date.now(),
+            seq: ++history.seq
+        };
+        history.messages.push(entry);
+
+        // retention limit exceeded: evict the oldest messages, always keep the newest
+        while (history.messages.length > this._conf.messageHistoryLimit) {
+            history.messages.shift();
+        }
+
+        // message was already delivered peer-to-peer: server only retains it
+        if (message.persistOnly) return;
+
+        // relay ws-fallback
+        if (this._conf.wsFallback) {
+            message.seq = entry.seq;
+            message.timestamp = entry.timestamp;
+            this._signalAndRelay(sender, message);
+        }
+        else {
+            console.log("Websocket fallback is not activated on this instance.")
+        }
+    }
+
+    _getRoomMessageHistory(roomId) {
+        if (!this._roomMessages[roomId]) {
+            this._roomMessages[roomId] = {
+                messages: [],
+                seq: 0,
+                cleanupTimer: null
+            };
+        }
+        return this._roomMessages[roomId];
+    }
+
+    _sendRoomMessageHistory(peer, roomType, roomId) {
+        const history = this._roomMessages[roomId];
+        if (!history) return;
+
+        // a peer joined the room: cancel the pending cleanup of its retained messages
+        if (history.cleanupTimer) {
+            clearTimeout(history.cleanupTimer);
+            history.cleanupTimer = null;
+        }
+
+        if (!history.messages.length) return;
+
+        // send the retained recent messages to the joining peer
+        this._send(peer, {
+            type: 'text-history',
+            roomType: roomType,
+            roomId: roomId,
+            messages: history.messages
+        });
+    }
+
+    _scheduleRoomMessagesCleanup(roomId) {
+        const history = this._roomMessages[roomId];
+        if (!history) return;
+
+        // Keep retained messages for a grace period after the last peer left,
+        // so that they survive e.g. a page reload of the only device in a room.
+        if (history.cleanupTimer) clearTimeout(history.cleanupTimer);
+        history.cleanupTimer = setTimeout(() => {
+            delete this._roomMessages[roomId];
+        }, this._conf.messageHistoryTtl);
     }
 
     _signalAndRelay(sender, message) {
@@ -180,6 +277,8 @@ export default class PairDropWsServer {
                 roomSecret: roomSecret,
             });
         }
+
+        delete this._roomMessages[roomSecret];
     }
 
     _onPairDeviceInitiate(sender) {
@@ -285,6 +384,12 @@ export default class PairDropWsServer {
             peer.removeRoomSecret(oldRoomSecret);
         }
         delete this._rooms[oldRoomSecret];
+
+        // keep retained messages under the new room secret
+        if (this._roomMessages[oldRoomSecret]) {
+            this._roomMessages[newRoomSecret] = this._roomMessages[oldRoomSecret];
+            delete this._roomMessages[oldRoomSecret];
+        }
     }
 
     _createPairKey(creator, roomSecret) {
@@ -345,6 +450,9 @@ export default class PairDropWsServer {
 
         // add peer to room
         this._rooms[roomId][peer.id] = peer;
+
+        // send retained recent messages of the room to the joining peer
+        this._sendRoomMessageHistory(peer, roomType, roomId);
     }
 
 
@@ -376,6 +484,7 @@ export default class PairDropWsServer {
         // delete room if empty and abort
         if (!Object.keys(this._rooms[roomId]).length) {
             delete this._rooms[roomId];
+            this._scheduleRoomMessagesCleanup(roomId);
             return;
         }
 

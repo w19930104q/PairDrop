@@ -1,4 +1,4 @@
-const cacheVersion = 'v1.11.3';
+const cacheVersion = 'v1.12.0-resumable-transfers';
 const cacheTitle = `pairdrop-cache-${cacheVersion}`;
 const relativePathsToCache = [
     './',
@@ -10,6 +10,7 @@ const relativePathsToCache = [
     'scripts/localization.js',
     'scripts/main.js',
     'scripts/network.js',
+    'scripts/transfer-reliability.js',
     'scripts/persistent-storage.js',
     'scripts/ui.js',
     'scripts/ui-main.js',

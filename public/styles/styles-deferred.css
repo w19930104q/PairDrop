@@ -250,6 +250,14 @@ x-peer[status] {
     pointer-events: none;
 }
 
+x-peer[offline] {
+    opacity: 0.72;
+}
+
+x-peer[offline] .icon-wrapper {
+    filter: grayscale(0.35);
+}
+
 x-peer x-icon {
     animation: pop 600ms ease-out 1;
 }

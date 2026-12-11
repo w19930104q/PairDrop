@@ -111,7 +111,13 @@ class PeersUI {
     }
 
     _onPeerConnected(peerId, connectionHash) {
-        if (!this.peers[peerId] || $(peerId)) return;
+        const $existingPeer = $(peerId);
+        if ($existingPeer) {
+            $existingPeer.removeAttribute('offline');
+            $existingPeer.ui?.setOffline?.(false, connectionHash);
+            return;
+        }
+        if (!this.peers[peerId]) return;
 
         const peer = this.peers[peerId];
 
@@ -150,17 +156,11 @@ class PeersUI {
     }
 
     _onPeerDisconnected(peerId) {
-        // Remove peer from UI
         const $peer = $(peerId);
         if (!$peer) return;
-        $peer.remove();
+        $peer.setAttribute('offline', '');
+        $peer.ui?.setOffline?.(true);
         this._evaluateOverflowingPeers();
-
-        // If no peer is shown -> start background animation again
-        if ($$('x-peers:empty')) {
-            Events.fire('background-animation', {animate: true});
-        }
-
     }
 
     _onRoomTypeRemoved(peerId, roomType) {
@@ -614,6 +614,14 @@ class PeerUI {
 
     setProgress(progress, status) {
         const $progress = this.$el.querySelector('.progress');
+        if (status === 'transfer') {
+            if (this._transferProgress !== undefined && this._transferProgress !== null) {
+                progress = Math.max(this._transferProgress, progress);
+            }
+            this._transferProgress = progress;
+        } else if (progress >= 1) {
+            this._transferProgress = null;
+        }
         if (0.5 < progress && progress < 1) {
             $progress.classList.add('over50');
         }
@@ -639,9 +647,25 @@ class PeerUI {
             this.$el.querySelector('.status').innerHTML = '';
             progress = 0;
             this.currentStatus = null;
+            this._transferProgress = null;
         }
         const degrees = `rotate(${360 * progress}deg)`;
         $progress.style.setProperty('--progress', degrees);
+    }
+
+    setOffline(offline) {
+        this.$el.toggleAttribute('offline', !!offline);
+        if (offline) {
+            this.$el.setAttribute('status', 'wait');
+            this.$el.querySelector('.status').innerText = Localization.getTranslation("peer-ui.waiting");
+            this.currentStatus = 'wait';
+            return;
+        }
+        if (this._transferProgress === null || this._transferProgress === undefined) {
+            this.$el.removeAttribute('status');
+            this.$el.querySelector('.status').innerText = '';
+            this.currentStatus = null;
+        }
     }
 
     _onDrop(e) {
@@ -963,7 +987,7 @@ class ReceiveFileDialog extends ReceiveDialog {
     async _displayFiles(peerId, displayName, connectionHash, files, imagesOnly, totalSize, badgeClassName) {
         this._parseFileData(displayName, connectionHash, files, imagesOnly, totalSize, badgeClassName);
 
-        let descriptor, url, filenameDownload;
+        let descriptor, archiveUrl, archiveFilename;
         if (files.length === 1) {
             descriptor = imagesOnly
                 ? Localization.getTranslation("dialogs.title-image")
@@ -989,35 +1013,20 @@ class ReceiveFileDialog extends ReceiveDialog {
 
         let downloadZipped = false;
         if (files.length > 1) {
-            downloadZipped = true;
             try {
-                let bytesCompleted = 0;
-                zipper.createNewZipWriter();
-                for (let i=0; i<files.length; i++) {
-                    await zipper.addFile(files[i], {
-                        onprogress: (progress) => {
-                            Events.fire('set-progress', {
-                                peerId: peerId,
-                                progress: (bytesCompleted + progress) / totalSize,
-                                status: 'process'
-                            })
-                        }
-                    });
-                    bytesCompleted += files[i].size;
+                if (!window.PairDropTransfer || typeof window.PairDropTransfer.createZipArchive !== 'function') {
+                    throw new Error('Reliable zip archive helper is unavailable');
                 }
-                url = await zipper.getBlobURL();
-
-                let now = new Date(Date.now());
-                let year = now.getFullYear().toString();
-                let month = (now.getMonth()+1).toString();
-                month = month.length < 2 ? "0" + month : month;
-                let date = now.getDate().toString();
-                date = date.length < 2 ? "0" + date : date;
-                let hours = now.getHours().toString();
-                hours = hours.length < 2 ? "0" + hours : hours;
-                let minutes = now.getMinutes().toString();
-                minutes = minutes.length < 2 ? "0" + minutes : minutes;
-                filenameDownload = `PairDrop_files_${year+month+date}_${hours+minutes}.zip`;
+                const archive = await window.PairDropTransfer.createZipArchive(files, progress => {
+                    Events.fire('set-progress', {
+                        peerId: peerId,
+                        progress: progress,
+                        status: 'process'
+                    });
+                });
+                archiveUrl = archive.url;
+                archiveFilename = archive.filename;
+                downloadZipped = true;
             } catch (e) {
                 console.error(e);
                 downloadZipped = false;
@@ -1029,8 +1038,8 @@ class ReceiveFileDialog extends ReceiveDialog {
         this.$downloadBtn.onclick = _ => {
             if (downloadZipped) {
                 let tmpZipBtn = document.createElement("a");
-                tmpZipBtn.download = filenameDownload;
-                tmpZipBtn.href = url;
+                tmpZipBtn.download = archiveFilename;
+                tmpZipBtn.href = archiveUrl;
                 tmpZipBtn.click();
             }
             else {
@@ -1077,12 +1086,20 @@ class ReceiveFileDialog extends ReceiveDialog {
             .catch(r => console.error(r));
     }
 
-    _downloadFilesIndividually(files) {
-        let tmpBtn = document.createElement("a");
-        for (let i=0; i<files.length; i++) {
-            tmpBtn.download = files[i].name;
-            tmpBtn.href = URL.createObjectURL(files[i]);
+    async _downloadFilesIndividually(files) {
+        for (let index = 0; index < files.length; index++) {
+            const file = files[index];
+            const tmpBtn = document.createElement("a");
+            const objectUrl = URL.createObjectURL(file);
+            tmpBtn.download = file.name;
+            tmpBtn.href = objectUrl;
+            document.body.appendChild(tmpBtn);
             tmpBtn.click();
+            tmpBtn.remove();
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+            if (index < files.length - 1) {
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
         }
     }
 

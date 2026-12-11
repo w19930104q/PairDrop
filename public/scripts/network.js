@@ -197,6 +197,14 @@ class ServerConnection {
             case 'text':
             case 'display-name-changed':
             case 'ws-chunk':
+            case 'transfer-hello':
+            case 'transfer-block-meta':
+            case 'transfer-data':
+            case 'transfer-block-ack':
+            case 'transfer-resume':
+            case 'transfer-resume-result':
+            case 'transfer-file-end':
+            case 'transfer-error':
                 // ws-fallback
                 if (this._wsConfig.wsFallback) {
                     Events.fire('ws-relay', JSON.stringify(msg));
@@ -331,6 +339,9 @@ class Peer {
 
         this._filesQueue = [];
         this._busy = false;
+        this._transfer = window.PairDropTransfer
+            ? window.PairDropTransfer.createController(this)
+            : null;
 
         // evaluate auto accept
         this._evaluateAutoAccept();
@@ -463,12 +474,19 @@ class Peer {
 
         this._filesRequested = files;
 
-        this.sendJSON({type: 'request',
+        const request = {
+            type: 'request',
             header: header,
             totalSize: totalSize,
             imagesOnly: imagesOnly,
             thumbnailDataUrl: dataUrl
-        });
+        };
+
+        if (this._transfer) {
+            await this._transfer.enqueueOutgoing(request, files);
+        } else {
+            this.sendJSON(request);
+        }
         Events.fire('set-progress', {peerId: this._peerId, progress: 0, status: 'wait'})
     }
 
@@ -530,6 +548,28 @@ class Peer {
             case 'header':
                 this._onFileHeader(messageJSON);
                 break;
+            case 'transfer-hello':
+                this._transfer?.handleHello();
+                break;
+            case 'transfer-block-meta':
+                this._transfer?.onBlockMeta(messageJSON);
+                break;
+            case 'transfer-data':
+                this._transfer?.handleDataMessage(messageJSON);
+                break;
+            case 'transfer-block-ack':
+                this._transfer?.handleBlockAck(messageJSON);
+                break;
+            case 'transfer-resume':
+            case 'transfer-resume-result':
+                this._transfer?.handleResumeMessage(messageJSON);
+                break;
+            case 'transfer-file-end':
+                this._transfer?.onFileEnd(messageJSON).catch(error => console.error('Failed to finalize received file:', error));
+                break;
+            case 'transfer-error':
+                this._transfer?.handleTransferError(messageJSON);
+                break;
             case 'partition':
                 this._onReceivedPartitionEnd(messageJSON);
                 break;
@@ -543,7 +583,7 @@ class Peer {
                 this._onFileTransferRequestResponded(messageJSON);
                 break;
             case 'file-transfer-complete':
-                this._onFileTransferCompleted();
+                this._onFileTransferCompleted(messageJSON);
                 break;
             case 'message-transfer-complete':
                 this._onMessageTransferCompleted();
@@ -559,6 +599,17 @@ class Peer {
 
     _onFilesTransferRequest(request) {
         if (this._requestPending) {
+            if (request.transferId && this._requestPending.transferId === request.transferId) {
+                // The same request is retried after a reconnect; show it again instead
+                // of treating the retry as a second concurrent transfer.
+                if (!this._autoAccept) {
+                    Events.fire('files-transfer-request', {
+                        request: request,
+                        peerId: this._peerId
+                    });
+                }
+                return;
+            }
             // Only accept one request at a time per peer
             this.sendJSON({type: 'files-transfer-response', accepted: false});
             return;
@@ -585,8 +636,24 @@ class Peer {
         });
     }
 
-    _respondToFileTransferRequest(accepted) {
-        this.sendJSON({type: 'files-transfer-response', accepted: accepted});
+    async _respondToFileTransferRequest(accepted) {
+        const request = this._requestPending;
+        let resume = [];
+
+        if (accepted && this._transfer && request && request.transferId) {
+            try {
+                resume = await this._transfer.prepareIncomingRequest(request);
+            } catch (error) {
+                console.error('Could not prepare resumable receive session:', error);
+            }
+        }
+
+        this.sendJSON({
+            type: 'files-transfer-response',
+            accepted: accepted,
+            transferId: request && request.transferId ? request.transferId : null,
+            resume: resume
+        });
         if (accepted) {
             this._requestAccepted = this._requestPending;
             this._totalBytesReceived = 0;
@@ -597,6 +664,9 @@ class Peer {
     }
 
     _onFileHeader(header) {
+        if (this._transfer && this._transfer.onFileHeader(header)) {
+            return;
+        }
         if (this._requestAccepted && this._requestAccepted.header.length) {
             this._lastProgress = 0;
             this._digester = new FileDigester({size: header.size, name: header.name, mime: header.mime},
@@ -617,6 +687,9 @@ class Peer {
     }
 
     _onChunkReceived(chunk) {
+        if (this._transfer && this._transfer.handleBinary(chunk)) {
+            return;
+        }
         if(!this._digester || !(chunk.byteLength || chunk.size)) return;
 
         this._digester.unchunk(chunk);
@@ -663,7 +736,11 @@ class Peer {
         }
     }
 
-    _onFileTransferCompleted() {
+    _onFileTransferCompleted(message) {
+        if (message && message.transferId && this._transfer && this._transfer.handleFileCompleteMessage(message)) {
+            this._chunker = null;
+            return;
+        }
         this._chunker = null;
         if (!this._filesQueue.length) {
             this._busy = false;
@@ -676,6 +753,9 @@ class Peer {
     }
 
     _onFileTransferRequestResponded(message) {
+        if (this._transfer && this._transfer.handleResponse(message)) {
+            return;
+        }
         if (!message.accepted) {
             Events.fire('set-progress', {peerId: this._peerId, progress: 1, status: 'wait'});
             this._filesRequested = null;
@@ -780,7 +860,9 @@ class RTCPeer extends Peer {
     }
 
     onServerMessage(message) {
-        if (!this._conn) this._connect();
+        if (!this._conn || this._conn.signalingState === 'closed' || this._conn.connectionState === 'closed') {
+            this._connect();
+        }
 
         if (message.sdp) {
             this._conn
@@ -808,6 +890,11 @@ class RTCPeer extends Peer {
         channel.onmessage = e => this._onMessage(e.data);
         channel.onclose = _ => this._onChannelClosed();
         this._channel = channel;
+        if (channel.readyState === 'open') {
+            this._transfer?.onTransportOpen();
+        } else {
+            channel.addEventListener('open', () => this._transfer?.onTransportOpen(), { once: true });
+        }
         Events.on('beforeunload', e => this._onBeforeUnload(e));
         Events.on('pagehide', _ => this._onPageHide());
         Events.fire('peer-connected', {peerId: this._peerId, connectionHash: this.getConnectionHash()});
@@ -846,8 +933,17 @@ class RTCPeer extends Peer {
         return hash;
     }
 
+    _safeConnectionHash() {
+        try {
+            return this.getConnectionHash();
+        } catch (error) {
+            console.warn('Could not derive connection hash:', error);
+            return '';
+        }
+    }
+
     _onBeforeUnload(e) {
-        if (this._busy) {
+        if (this._busy || (this._transfer && this._transfer.hasActiveOutgoing())) {
             e.preventDefault();
             return Localization.getTranslation("notifications.unfinished-transfers-warning");
         }
@@ -867,21 +963,36 @@ class RTCPeer extends Peer {
 
     _onChannelClosed() {
         console.log('RTC: channel closed', this._peerId);
+        this._transfer?.onTransportClosed();
         Events.fire('peer-disconnected', this._peerId);
         if (!this._isCaller) return;
-        this._connect(); // reopen the channel
+        clearTimeout(this._reconnectChannelTimer);
+        this._reconnectChannelTimer = setTimeout(() => this._connect(), 500); // reopen the channel
     }
 
     _onConnectionStateChange() {
         console.log('RTC: state changed:', this._conn.connectionState);
         switch (this._conn.connectionState) {
+            case 'connected':
+            case 'completed':
+                if (this._channel && this._channel.readyState === 'open') {
+                    this._transfer?.onTransportOpen();
+                    Events.fire('peer-connected', {
+                        peerId: this._peerId,
+                        connectionHash: this._safeConnectionHash()
+                    });
+                }
+                break;
             case 'disconnected':
                 Events.fire('peer-disconnected', this._peerId);
                 this._onError('rtc connection disconnected');
                 break;
             case 'failed':
                 Events.fire('peer-disconnected', this._peerId);
+                this._transfer?.onTransportClosed();
                 this._onError('rtc connection failed');
+                clearTimeout(this._reconnectChannelTimer);
+                this._reconnectChannelTimer = setTimeout(() => this.refresh(), 1000);
                 break;
         }
     }
@@ -968,9 +1079,16 @@ class WSPeer extends Peer {
 
     onServerMessage(message) {
         this._peerId = message.sender.id;
+        this._transfer?.onTransportOpen();
         Events.fire('peer-connected', {peerId: message.sender.id, connectionHash: this.getConnectionHash()})
         if (message.connected) return;
         this._sendSignal(true);
+    }
+
+    refresh() {
+        if (this._server && typeof this._server._isConnected === 'function' && this._server._isConnected()) {
+            this._sendSignal(false);
+        }
     }
 
     getConnectionHash() {
@@ -1083,7 +1201,13 @@ class PeersManager {
 
     async _onFilesSelected(message) {
         let files = mime.addMissingMimeTypesToFiles([...message.files]);
-        await this.peers[message.to].requestFileTransfer(files);
+        const peer = this.peers[message.to];
+        if (!peer) {
+            console.warn('Selected files for a peer that is no longer registered:', message.to);
+            Events.fire('notify-user', 'The selected peer is not connected. The files were not sent.');
+            return;
+        }
+        await peer.requestFileTransfer(files);
     }
 
     _onSendText(message) {
@@ -1096,7 +1220,17 @@ class PeersManager {
         }
         if (message.disconnect === true) {
             // if user actively disconnected from PairDrop server, disconnect all peer to peer connections immediately
-            this._disconnectOrRemoveRoomTypeByPeerId(message.peerId, message.roomType);
+            const peer = this.peers[message.peerId];
+            const rtcChannelStillOpen = !!(peer && peer.rtcSupported &&
+                typeof peer._isConnected === 'function' && peer._isConnected());
+
+            if (rtcChannelStillOpen) {
+                // The signaling socket/room presence changed, but the ordered P2P data
+                // channel is still usable. Do not tear down an active resumable transfer.
+                console.log('Peer left signaling room while RTC channel remains open; retaining transfer', message.peerId);
+            } else {
+                this._disconnectOrRemoveRoomTypeByPeerId(message.peerId, message.roomType);
+            }
 
             // If no peers are connected anymore, we can safely assume that no other tab on the same browser is connected:
             // Tidy up peerIds in localStorage
@@ -1135,12 +1269,17 @@ class PeersManager {
 
     _onPeerDisconnected(peerId) {
         const peer = this.peers[peerId];
-        delete this.peers[peerId];
-        if (!peer || !peer._conn) return;
-        if (peer._channel) peer._channel.onclose = null;
-        peer._conn.close();
-        peer._busy = false;
-        peer._roomIds = {};
+        if (!peer) return;
+
+        // Keep the Peer and its persistent transfer controller alive. A DataChannel
+        // can be rebuilt and the remote device can rejoin; deleting the queue here
+        // used to make queued files disappear during a brief disconnect.
+        const rtcChannelStillOpen = !!(peer.rtcSupported &&
+            typeof peer._isConnected === 'function' && peer._isConnected());
+        if (!rtcChannelStillOpen) {
+            peer._transfer?.onTransportClosed();
+        }
+        peer._onManagerPeerDisconnected?.();
     }
 
     _onRoomSecretsDeleted(roomSecrets) {

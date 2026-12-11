@@ -162,7 +162,11 @@
         "message-transfer-completed": "Message transfer completed",
         "unfinished-transfers-warning": "There are unfinished transfers. Are you sure you want to close PairDrop?",
         "rate-limit-join-key": "Rate limit reached. Wait 10 seconds and try again.",
-        "selected-peer-left": "Selected peer left"
+        "selected-peer-left": "Selected peer left",
+        "transfer-queue-retained": "Connection interrupted. Queued files are retained and will resume automatically.",
+        "transfer-resumed": "Transfer resumed from the received offset.",
+        "transfer-failed-retry": "A file transfer failed. The queued files remain available for retry.",
+        "transfer-block-verification-failed": "A received block failed verification. Reconnecting will resume the partial file."
     },
     "document-titles": {
         "file-received": "File Received",

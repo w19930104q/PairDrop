@@ -102,6 +102,14 @@ export default class PairDropWsServer {
             case 'text':
             case 'display-name-changed':
             case 'ws-chunk':
+            case 'transfer-hello':
+            case 'transfer-block-meta':
+            case 'transfer-data':
+            case 'transfer-block-ack':
+            case 'transfer-resume':
+            case 'transfer-resume-result':
+            case 'transfer-file-end':
+            case 'transfer-error':
                 // relay ws-fallback
                 if (this._conf.wsFallback) {
                     this._signalAndRelay(sender, message);

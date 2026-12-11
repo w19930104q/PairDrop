@@ -106,6 +106,38 @@ x-peer {
     flex-wrap: wrap;
 }
 
+/* Presence is already known while the peer-to-peer channel is still
+   establishing: show the device but signal that transfers are not ready yet. */
+x-peer.connecting label {
+    pointer-events: none;
+}
+
+x-peer.connecting .icon-wrapper {
+    opacity: 0.65;
+    animation: peer-connecting-pulse 1.2s ease-in-out infinite;
+}
+
+x-peer.connecting .name,
+x-peer.connecting .device-name {
+    opacity: 0.75;
+}
+
+/* The peer is present in the room but no data channel could be established. */
+x-peer.connection-failed .icon-wrapper {
+    animation: none;
+    opacity: 0.5;
+    filter: grayscale(0.6);
+}
+
+@keyframes peer-connecting-pulse {
+    0%, 100% {
+        opacity: 0.45;
+    }
+    50% {
+        opacity: 0.9;
+    }
+}
+
 x-peer input[type="file"] {
     visibility: hidden;
     position: absolute;

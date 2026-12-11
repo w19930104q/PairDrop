@@ -1,12 +1,13 @@
 {
   "name": "pairdrop",
-  "version": "1.11.3",
+  "version": "1.11.4",
   "type": "module",
   "description": "",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "start:prod": "node server/index.js --rate-limit --auto-restart"
+    "start:prod": "node server/index.js --rate-limit --auto-restart",
+    "test": "node dev/tests/ws-server.test.js && node dev/tests/halfopen.test.mjs"
   },
   "author": "",
   "license": "ISC",

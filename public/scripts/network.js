@@ -880,7 +880,10 @@ class RTCPeer extends Peer {
                 this._onError('rtc connection disconnected');
                 break;
             case 'failed':
-                Events.fire('peer-disconnected', this._peerId);
+                // The device is still present in the room but the data channel
+                // cannot be established: keep the entry, mark it unavailable
+                // instead of showing an endless "connecting" state.
+                Events.fire('peer-connection-failed', this._peerId);
                 this._onError('rtc connection failed');
                 break;
         }
@@ -984,6 +987,10 @@ class PeersManager {
     constructor(serverConnection) {
         this.peers = {};
         this._server = serverConnection;
+        // True while the signaling connection is down. Peer presence messages
+        // received during that time are used to reconcile the local state
+        // against the authoritative server state once reconnected.
+        this._reconciling = false;
         Events.on('signal', e => this._onMessage(e.detail));
         Events.on('peers', e => this._onPeers(e.detail));
         Events.on('files-selected', e => this._onFilesSelected(e.detail));
@@ -1017,6 +1024,9 @@ class PeersManager {
 
     _onMessage(message) {
         const peerId = message.sender.id;
+        // Signaling messages can arrive in flight for a peer that has already
+        // been removed after a peer-left event or a post-reconnect reconcile.
+        if (!this._peerExists(peerId)) return;
         this.peers[peerId].onServerMessage(message);
     }
 
@@ -1064,9 +1074,38 @@ class PeersManager {
     }
 
     _onPeers(message) {
+        const roomPeerIds = new Set(message.peers.map(peer => peer.id));
+
+        if (this._reconciling) {
+            // Snapshot received after a reconnect: peers that were in this room
+            // before the disconnect but are missing from the server snapshot
+            // have left while we were offline. Remove them without waiting for
+            // RTC connection state changes.
+            this._reconcileRoom(message.roomType, message.roomId, roomPeerIds);
+
+            // Snapshots for all joined rooms arrive in quick succession once
+            // reconnected; end the reconciliation window after they settle.
+            clearTimeout(this._reconcileTimer);
+            this._reconcileTimer = setTimeout(() => {
+                this._reconciling = false;
+            }, 500);
+        }
+
         message.peers.forEach(peer => {
             this._createOrRefreshPeer(true, peer.id, message.roomType, message.roomId, peer.rtcSupported);
         })
+    }
+
+    _reconcileRoom(roomType, roomId, roomPeerIds) {
+        for (const peerId of Object.keys(this.peers)) {
+            const peer = this.peers[peerId];
+
+            if (!peer._roomIds[roomType] || peer._roomIds[roomType] !== roomId) continue;
+            if (roomPeerIds.has(peerId)) continue;
+
+            // The peer is no longer present in this room on the server.
+            this._disconnectOrRemoveRoomTypeByPeerId(peerId, roomType);
+        }
     }
 
     _onWsRelay(message) {
@@ -1074,6 +1113,7 @@ class PeersManager {
 
         const messageJSON = JSON.parse(message);
         if (messageJSON.type === 'ws-chunk') message = base64ToArrayBuffer(messageJSON.chunk);
+        if (!this._peerExists(messageJSON.sender.id)) return;
         this.peers[messageJSON.sender.id]._onMessage(message);
     }
 
@@ -1091,23 +1131,23 @@ class PeersManager {
     }
 
     _onPeerLeft(message) {
-        if (this._peerExists(message.peerId) && this._webRtcSupported(message.peerId)) {
-            console.log('WSPeer left:', message.peerId);
-        }
-        if (message.disconnect === true) {
-            // if user actively disconnected from PairDrop server, disconnect all peer to peer connections immediately
-            this._disconnectOrRemoveRoomTypeByPeerId(message.peerId, message.roomType);
+        if (!this._peerExists(message.peerId)) return;
 
-            // If no peers are connected anymore, we can safely assume that no other tab on the same browser is connected:
-            // Tidy up peerIds in localStorage
-            if (Object.keys(this.peers).length === 0) {
-                BrowserTabsConnector
-                    .removeOtherPeerIdsFromLocalStorage()
-                    .then(peerIds => {
-                        if (!peerIds) return;
-                        console.log("successfully removed other peerIds from localStorage");
-                    });
-            }
+        // A peer-left message is the authoritative server signal that the peer
+        // has left a room. Remove that room membership immediately instead of
+        // waiting for the peer-to-peer connection to notice, so no offline
+        // device keeps showing up in the list.
+        this._disconnectOrRemoveRoomTypeByPeerId(message.peerId, message.roomType);
+
+        // If no peers are connected anymore, we can safely assume that no other tab on the same browser is connected:
+        // Tidy up peerIds in localStorage
+        if (Object.keys(this.peers).length === 0) {
+            BrowserTabsConnector
+                .removeOtherPeerIdsFromLocalStorage()
+                .then(peerIds => {
+                    if (!peerIds) return;
+                    console.log("successfully removed other peerIds from localStorage");
+                });
         }
     }
 
@@ -1124,6 +1164,11 @@ class PeersManager {
     }
 
     _onWsDisconnected() {
+        // Mark the local presence state as stale: the next 'peers' snapshots
+        // are reconciled against the authoritative server state to drop devices
+        // that left while the connection was down.
+        this._reconciling = true;
+
         if (!this._wsConfig || !this._wsConfig.wsFallback) return;
 
         for (const peerId in this.peers) {

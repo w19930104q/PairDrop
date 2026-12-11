@@ -20,6 +20,7 @@ export default class PairDropWsServer {
 
     _onConnection(peer) {
         peer.socket.on('message', message => this._onMessage(peer, message));
+        peer.socket.on('close', () => this._disconnect(peer));
         peer.socket.onerror = e => console.error(e);
 
         this._keepAlive(peer);
@@ -135,6 +136,12 @@ export default class PairDropWsServer {
     }
 
     _disconnect(sender) {
+        // Make disconnect idempotent: keepalive timeout and the socket 'close'
+        // event can fire for the same peer, especially after an ungraceful
+        // network failure.
+        if (sender._isDisconnected) return;
+        sender._isDisconnected = true;
+
         this._removePairKey(sender.pairKey);
         sender.pairKey = null;
 
@@ -145,7 +152,11 @@ export default class PairDropWsServer {
         this._leaveAllSecretRooms(sender, true);
         this._leavePublicRoom(sender, true);
 
-        sender.socket.terminate();
+        // 'close' events already happen on terminated/dead sockets.
+        if (sender.socket.readyState === sender.socket.OPEN
+            || sender.socket.readyState === sender.socket.CONNECTING) {
+            sender.socket.terminate();
+        }
     }
 
     _onRoomSecrets(sender, message) {
@@ -266,7 +277,9 @@ export default class PairDropWsServer {
     }
 
     _onLeavePublicRoom(sender) {
-        this._leavePublicRoom(sender, true);
+        // The peer stays connected but leaves the room, so the peer-left
+        // notification must not be flagged as a full disconnect.
+        this._leavePublicRoom(sender, false);
         this._send(sender, { type: 'public-room-left' });
     }
 
@@ -460,8 +473,10 @@ export default class PairDropWsServer {
             };
         }
 
-        if (Date.now() - this._keepAliveTimers[peer.id].lastBeat > 5 * timeout) {
-            // Disconnect peer if unresponsive for 10s
+        if (Date.now() - this._keepAliveTimers[peer.id].lastBeat > 3 * timeout) {
+            // Disconnect peer if unresponsive for 3s.
+            // The socket 'close' handler removes responsive peers instantly,
+            // so this only acts as a backstop for half-open connections.
             this._disconnect(peer);
             return;
         }

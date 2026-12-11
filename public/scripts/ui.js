@@ -17,6 +17,12 @@ class PeersUI {
         this.$shareModeEditBtn = $$('.shr-panel .edit-btn');
 
         this.peers = {};
+        // Schedules list mutations into one animation frame so a burst of
+        // presence events (e.g. 100 devices joining) does not trigger a layout
+        // per device.
+        this._renderScheduled = false;
+        this._pendingPeerIds = new Set();
+        this._removedPeerIds = new Set();
 
         this.shareMode = {
             active: false,
@@ -26,9 +32,9 @@ class PeersUI {
         }
 
         Events.on('peer-joined', e => this._onPeerJoined(e.detail));
-        Events.on('peer-added', _ => this._evaluateOverflowingPeers());
         Events.on('peer-connected', e => this._onPeerConnected(e.detail.peerId, e.detail.connectionHash));
         Events.on('peer-disconnected', e => this._onPeerDisconnected(e.detail));
+        Events.on('peer-connection-failed', e => this._onPeerConnectionFailed(e.detail));
         Events.on('peers', e => this._onPeers(e.detail));
         Events.on('set-progress', e => this._onSetProgress(e.detail));
 
@@ -66,10 +72,14 @@ class PeersUI {
     }
 
     _changePeerDisplayName(peerId, displayName) {
-        this.peers[peerId].name.displayName = displayName;
-        const peerIdNode = $(peerId);
-        if (peerIdNode && displayName) peerIdNode.querySelector('.name').textContent = displayName;
-        this._redrawPeerRoomTypes(peerId);
+        const peer = this.peers[peerId];
+        if (!peer) return;
+
+        // Keep the raw name sent by the device; the shown label is derived in
+        // _refreshDisplayNames so devices sharing a display name stay
+        // distinguishable.
+        peer.name.displayName = displayName;
+        this._scheduleRender();
     }
 
     _onPeerDisplayNameChanged(e) {
@@ -99,7 +109,7 @@ class PeersUI {
         if (existingPeer) {
             // peer already exists. Abort but add roomType to GUI
             existingPeer._roomIds[roomType] = roomId;
-            this._redrawPeerRoomTypes(peer.id);
+            this._scheduleRender();
             return;
         }
 
@@ -107,18 +117,128 @@ class PeersUI {
         peer._roomIds = {};
 
         peer._roomIds[roomType] = roomId;
+        peer._connected = false;
         this.peers[peer.id] = peer;
+
+        // Render the device as soon as the server reports its presence instead
+        // of waiting for the peer-to-peer connection to be established. This
+        // keeps the room list in sync within the signaling round-trip time.
+        this._removedPeerIds.delete(peer.id);
+        this._pendingPeerIds.add(peer.id);
+        this._scheduleRender();
     }
 
     _onPeerConnected(peerId, connectionHash) {
-        if (!this.peers[peerId] || $(peerId)) return;
-
         const peer = this.peers[peerId];
+        if (!peer || peer._connected) return;
+        peer._connected = true;
 
-        new PeerUI(peer, connectionHash, {
-            active: this.shareMode.active,
-            descriptor: this.shareMode.descriptor,
+        const $peer = $(peerId);
+        if ($peer && $peer.ui) {
+            // The node was already rendered while the connection was pending.
+            $peer.ui.setConnected(connectionHash);
+        }
+        else {
+            new PeerUI(peer, connectionHash, {
+                active: this.shareMode.active,
+                descriptor: this.shareMode.descriptor,
+            });
+        }
+        this._redrawPeerRoomTypes(peerId);
+    }
+
+    _onPeerConnectionFailed(peerId) {
+        const peer = this.peers[peerId];
+        const $peer = $(peerId);
+        if (!peer || !$peer) return;
+
+        peer._connected = false;
+        $peer.classList.add('connecting', 'connection-failed');
+
+        const $input = $peer.querySelector('input');
+        if ($input) $input.setAttribute('disabled', '');
+    }
+
+    _scheduleRender() {
+        if (this._renderScheduled) return;
+        this._renderScheduled = true;
+
+        requestAnimationFrame(() => {
+            this._renderScheduled = false;
+            this._flushPendingPeers();
+            this._flushRemovedPeers();
+            this._refreshDisplayNames();
+            this._evaluateOverflowingPeers();
         });
+    }
+
+    _flushPendingPeers() {
+        for (const peerId of this._pendingPeerIds) {
+            const peer = this.peers[peerId];
+            // The peer may have left again before the frame ran.
+            if (!peer || $(peerId)) continue;
+
+            new PeerUI(peer, '', {
+                active: this.shareMode.active,
+                descriptor: this.shareMode.descriptor,
+            });
+        }
+        this._pendingPeerIds.clear();
+    }
+
+    _flushRemovedPeers() {
+        for (const peerId of this._removedPeerIds) {
+            const $peer = $(peerId);
+            if ($peer) $peer.remove();
+        }
+        this._removedPeerIds.clear();
+    }
+
+    // Devices with the same display name (the generated color-animal names are
+    // not unique) get a stable short suffix derived from their peer id so they
+    // can always be told apart.
+    _refreshDisplayNames() {
+        const nameGroups = {};
+
+        for (const peerId in this.peers) {
+            const peer = this.peers[peerId];
+            const baseName = peer.name.displayName;
+            if (!nameGroups[baseName]) nameGroups[baseName] = [];
+            nameGroups[baseName].push(peer);
+        }
+
+        for (const baseName in nameGroups) {
+            const group = nameGroups[baseName];
+
+            // Only suffixes that are actually needed get one: 4 characters are
+            // enough for realistic room sizes, 6 keeps even 100-device rooms
+            // collision-free.
+            const suffixLength = group.length > 1 ? this._suffixLength(group) : 0;
+
+            for (const peer of group) {
+                const label = suffixLength
+                    ? `${baseName} (${peer.id.substring(0, suffixLength)})`
+                    : baseName;
+
+                peer._displayLabel = label;
+
+                const $peer = $(peer.id);
+                if (!$peer) continue;
+
+                const $name = $peer.querySelector('.name');
+                if ($name.textContent !== label) $name.textContent = label;
+                // Expose the full, stable identity on hover.
+                if ($name.title !== peer.id) $name.title = peer.id;
+            }
+        }
+    }
+
+    _suffixLength(group) {
+        for (const length of [4, 6, 8]) {
+            const suffixes = group.map(peer => peer.id.substring(0, length));
+            if (new Set(suffixes).size === group.length) return length;
+        }
+        return 8;
     }
 
     _redrawPeerRoomTypes(peerId) {
@@ -150,14 +270,20 @@ class PeersUI {
     }
 
     _onPeerDisconnected(peerId) {
-        // Remove peer from UI
-        const $peer = $(peerId);
-        if (!$peer) return;
-        $peer.remove();
-        this._evaluateOverflowingPeers();
+        // Remove peer from both the internal state and the DOM. Keeping the
+        // internal entry around previously left room states referencing
+        // devices that had already left.
+        const peer = this.peers[peerId];
+        delete this.peers[peerId];
+        this._pendingPeerIds.delete(peerId);
+
+        if (peer && peer._roomIds) peer._roomIds = {};
+
+        this._removedPeerIds.add(peerId);
+        this._scheduleRender();
 
         // If no peer is shown -> start background animation again
-        if ($$('x-peers:empty')) {
+        if (!Object.keys(this.peers).length) {
             Events.fire('background-animation', {animate: true});
         }
 
@@ -170,7 +296,7 @@ class PeersUI {
 
         delete peer._roomIds[roomType];
 
-        this._redrawPeerRoomTypes(peerId)
+        this._scheduleRender();
     }
 
     _onSetProgress(progress) {
@@ -411,8 +537,7 @@ class PeerUI {
         this.$xPeers = $$('x-peers');
 
         this._peer = peer;
-        this._connectionHash =
-            `${connectionHash.substring(0, 4)} ${connectionHash.substring(4, 8)} ${connectionHash.substring(8, 12)} ${connectionHash.substring(12, 16)}`;
+        this._connectionHash = this._formatConnectionHash(connectionHash);
 
         // This is needed if the ShareMode is started BEFORE the PeerUI is drawn.
         this._shareMode = shareMode;
@@ -420,13 +545,24 @@ class PeerUI {
         this._initDom();
 
         this.$xPeers.appendChild(this.$el);
-        Events.fire('peer-added');
+        this._onAppended();
 
         // ShareMode
         Events.on('share-mode-changed', e => this._onShareModeChanged(e.detail.active, e.detail.descriptor));
 
         // Stop background animation
         Events.fire('background-animation', {animate: false});
+    }
+
+    _onAppended() {
+        Events.fire('peer-added');
+
+        // While the peer-to-peer channel is still being established, files
+        // cannot be transferred yet.
+        if (!this._peer._connected) {
+            const $input = this.$el.querySelector('input');
+            if ($input) $input.setAttribute('disabled', '');
+        }
     }
 
     html() {
@@ -460,6 +596,7 @@ class PeerUI {
 
         this.$el.querySelector('svg use').setAttribute('xlink:href', this._icon());
         this.$el.querySelector('.name').textContent = this._displayName();
+        this.$el.querySelector('.name').title = this._peer.id;
         this.$el.querySelector('.device-name').textContent = this._deviceName();
 
         this.$label = this.$el.querySelector('label');
@@ -474,6 +611,23 @@ class PeerUI {
         Object.keys(this._peer._roomIds).forEach(roomType => this.$el.classList.add(`type-${roomType}`));
 
         if (!this._peer.rtcSupported || !window.isRtcSupported) this.$el.classList.add('ws-peer');
+
+        if (!this._peer._connected) this.$el.classList.add('connecting');
+    }
+
+    _formatConnectionHash(connectionHash) {
+        if (!connectionHash) return '';
+        return `${connectionHash.substring(0, 4)} ${connectionHash.substring(4, 8)} ${connectionHash.substring(8, 12)} ${connectionHash.substring(12, 16)}`;
+    }
+
+    setConnected(connectionHash) {
+        this._connectionHash = this._formatConnectionHash(connectionHash);
+        this.$el.classList.remove('connecting', 'connection-failed');
+
+        // The peer-to-peer channel is ready: sending files/text is now
+        // possible, so the input can be enabled.
+        const $input = this.$el.querySelector('input');
+        if ($input) $input.removeAttribute('disabled');
     }
 
     _initDom() {
@@ -572,7 +726,8 @@ class PeerUI {
     }
 
     _displayName() {
-        return this._peer.name.displayName;
+        // Use the possibly disambiguated label maintained by PeersUI.
+        return this._peer._displayLabel || this._peer.name.displayName;
     }
 
     _deviceName() {
